@@ -1,0 +1,45 @@
+// M2 targeted regression: the atomic intrinsics std's locks use (println_fmt, vec_string,
+// layout_sizes, fs_roundtrip): AtomicLoad and AtomicStore at both MIR orderings, CompareExchange
+// on integers of 1 and 8 bytes, u32, bool and a raw pointer, and SpinLoop. No println!: stdout's
+// lock is what these atomics unblock. Each check sets one bit; exit = flags - 100.
+#![dialect(Rust)]
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+
+fn main() {
+    let mut flags: i32 = 0;
+
+    let a = AtomicU32::new(5);
+    a.store(9, Ordering::SeqCst);
+    if a.load(Ordering::SeqCst) == 9 { flags += 1; }
+    a.store(11, Ordering::Relaxed);
+    if a.load(Ordering::Relaxed) == 11 { flags += 2; }
+    flags += match a.compare_exchange(11, 20, Ordering::AcqRel, Ordering::Acquire) { Ok(11) => 4, _ => 0 };
+    let miss = match a.compare_exchange(11, 30, Ordering::SeqCst, Ordering::SeqCst) { Err(20) => true, _ => false };
+    if miss && a.load(Ordering::SeqCst) == 20 { flags += 8; }
+
+    let b = AtomicU8::new(250);
+    let hit = match b.compare_exchange(250, 255, Ordering::SeqCst, Ordering::Relaxed) { Ok(250) => true, _ => false };
+    if hit && b.load(Ordering::Relaxed) == 255 { flags += 16; }
+
+    let u = AtomicUsize::new(1usize << 40);
+    u.store((1usize << 41) | 3, Ordering::SeqCst);
+    let lu = u.load(Ordering::SeqCst);
+    let swapped = match u.compare_exchange(lu, 4, Ordering::SeqCst, Ordering::SeqCst) { Ok(_) => true, Err(_) => false };
+    if lu >> 41 == 1 && lu & 0xff == 3 && swapped && u.load(Ordering::Relaxed) == 4 { flags += 32; }
+
+    let mut x: u32 = 7;
+    let mut y: u32 = 8;
+    let px: *mut u32 = &mut x;
+    let py: *mut u32 = &mut y;
+    let p = AtomicPtr::new(px);
+    let moved = match p.compare_exchange(px, py, Ordering::AcqRel, Ordering::Acquire) { Ok(_) => true, Err(_) => false };
+    if moved && unsafe { *p.load(Ordering::SeqCst) } == 8 { flags += 64; }
+
+    let d = AtomicBool::new(false);
+    std::hint::spin_loop();
+    let set = match d.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst) { Ok(false) => true, _ => false };
+    if set && d.load(Ordering::Relaxed) { flags += 128; }
+
+    // all eight checks: 255 - 100 = 155
+    std::process::exit(flags - 100);
+}

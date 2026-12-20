@@ -1,0 +1,21 @@
+// M2 targeted regression: integer unary ops other than Not (std::io::decode reaches Neg,
+// core::str::chars reaches CountOnes, shift checks reach LeadingZeros). Operands pass through
+// a function so none is a constant. Widths 8, 16, 32, 64.
+#![dialect(Rust)]
+
+fn v32(x: u32) -> u32 { x }
+fn vi32(x: i32) -> i32 { x }
+
+fn main() {
+    let x = v32(0x0000_F0F0);
+    let a = x.count_ones();                          // 8
+    let b = x.leading_zeros();                       // 16
+    let c = x.trailing_zeros();                      // 4
+    let s = if x.swap_bytes() == 0xF0F0_0000 { 10 } else { 0 };
+    let r = (v32(1) as u8).reverse_bits() as u32 >> 4; // 128 >> 4 = 8
+    let n = -vi32(5) + 10;                           // 5
+    let z = (v32(0) as u64).leading_zeros() / 8;     // 64 / 8 = 8
+    let w = ((v32(1) as u16) << 15).trailing_zeros(); // 15
+    // 8 + 16 + 4 + 10 + 8 + 5 + 8 + 15 = 74
+    std::process::exit((a + b + c + s + r + z + w) as i32 + n);
+}

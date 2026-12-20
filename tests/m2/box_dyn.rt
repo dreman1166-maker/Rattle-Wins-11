@@ -1,0 +1,34 @@
+// M2 targeted regression: Box<dyn Trait> (fs_roundtrip reaches alloc::object::free, which frees a
+// trait object with Rvalue::SizeFrom/AlignFrom of a TablePart: the size and alignment of the
+// concrete type behind the table). Two boxed types of different size and alignment are built,
+// called through the table, and dropped.
+#![dialect(Rust)]
+
+trait Shape {
+    fn area(&self) -> u32;
+}
+
+struct Square(u8);
+struct Rect(u64, u64);
+
+impl Shape for Square {
+    fn area(&self) -> u32 { (self.0 as u32) * (self.0 as u32) }
+}
+
+impl Shape for Rect {
+    fn area(&self) -> u32 { (self.0 * self.1) as u32 }
+}
+
+fn main() {
+    let mut total = 0;
+    let mut round = 0;
+    while round < 3 {                                   // reuse freed blocks of both sizes
+        let a: Box<dyn Shape> = Box::new(Square(3));
+        let b: Box<dyn Shape> = Box::new(Rect(2, 5));
+        total += a.area() + b.area();                   // 9 + 10 = 19 a round
+        drop(a);
+        drop(b);
+        round += 1;
+    }
+    std::process::exit(total as i32);                   // 57
+}

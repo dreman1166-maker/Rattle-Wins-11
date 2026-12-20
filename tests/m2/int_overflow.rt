@@ -1,0 +1,25 @@
+// M2 targeted regression: signed overflow detection at 64 bits. The runtime checked signed
+// add/sub/mul by redoing the operation in int64_t, which itself wraps at 64 bits, so i64
+// overflow went unseen; and MIN / -1 is undefined in C (a hardware fault on x64). Operands
+// pass through a function so none is a constant. Each case sets one bit of the exit code.
+#![dialect(Rust)]
+
+fn vi64(x: i64) -> i64 { x }
+fn vi32(x: i32) -> i32 { x }
+
+fn main() {
+    let max = vi64(i64::MAX);
+    let min = vi64(i64::MIN);
+    let m1 = vi64(-1);
+    let mut r = 0;
+    if max.checked_add(vi64(1)).is_none() { r |= 1; }
+    if min.checked_sub(vi64(1)).is_none() { r |= 2; }
+    if max.checked_mul(vi64(2)).is_none() { r |= 4; }
+    if max.overflowing_add(vi64(1)).1 { r |= 8; }
+    if min.wrapping_div(m1) == min { r |= 16; }
+    if min.checked_div(m1).is_none() { r |= 32; }
+    if min.wrapping_rem(m1) == 0 && vi64(7).checked_mul(vi64(-3)) == Some(-21) { r |= 64; }
+    if vi32(i32::MAX).checked_mul(vi32(2)).is_none() && vi32(-5).checked_add(vi32(3)) == Some(-2) { r |= 128; }
+    // all eight hold: 255
+    std::process::exit(r);
+}

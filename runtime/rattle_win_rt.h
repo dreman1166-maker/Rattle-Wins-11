@@ -470,6 +470,31 @@ static void rt_bulk(rv_t* d, int op, const rv_t* p, const rv_t* q, const rv_t* s
     rt_scalar(d, 0);
 }
 
+/* atomics: MSVC compiler intrinsics (inline, no CRT); each is a full barrier, which covers both
+   MIR orderings (AcquireRelease, SeqCst) */
+char _InterlockedExchange8(char volatile* p, char v);
+short _InterlockedExchange16(short volatile* p, short v);
+long _InterlockedExchange(long volatile* p, long v);
+__int64 _InterlockedExchange64(__int64 volatile* p, __int64 v);
+#pragma intrinsic(_InterlockedExchange8, _InterlockedExchange16, _InterlockedExchange, _InterlockedExchange64)
+
+/* Swap(ordering, ty): (pointer, value) -> the old value. size is 1, 2, 4 or 8; cls 'p' for a
+   pointer (its address is the value), otherwise the scalar bits. Atomic accesses need the
+   type's natural alignment, so a misaligned pointer panics instead of tearing. */
+static void rt_swap(rv_t* d, const rv_t* p, const rv_t* v, uint32_t size, char cls) {
+    uint64_t a = rt_ptr(p), nv = cls == 'p' ? rt_ptr(v) : rt_get_bits(v), old;
+    if (a & (size - 1)) rt_panic("misaligned atomic");
+    switch (size) {
+    case 1: old = (uint8_t)_InterlockedExchange8((char volatile*)(uintptr_t)a, (char)nv); break;
+    case 2: old = (uint16_t)_InterlockedExchange16((short volatile*)(uintptr_t)a, (short)nv); break;
+    case 4: old = (uint32_t)_InterlockedExchange((long volatile*)(uintptr_t)a, (long)nv); break;
+    case 8: old = (uint64_t)_InterlockedExchange64((__int64 volatile*)(uintptr_t)a, (__int64)nv); break;
+    default: rt_panic("atomic size"); return;
+    }
+    rt_scalar(d, old);
+    if (cls == 'p') d->addr = old;
+}
+
 /* transmute: the source's bytes (size_of(from) == size_of(to)) reread as the target class.
    A pointer source keeps its address in .addr, so it is spilled to 8 bytes first. */
 static void rt_transmute(rv_t* d, const rv_t* src, char scls, uint32_t size, char dcls) {

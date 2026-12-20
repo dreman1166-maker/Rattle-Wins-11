@@ -546,6 +546,18 @@ class Gen:
                 if sc not in RUNTIME_SYSCALLS:
                     self.syscall_stubs.setdefault(sc, len(args))
                 self.emit('rt_sys_%s(&l%d%s);' % (sc, dst, ''.join(', ' + a for a in argx)), ind)
+            elif intr[0] == 'Swap':
+                # Swap(ordering, ty): (pointer, value) -> old value, atomically. Scalars of
+                # 1/2/4/8 bytes, bool and pointers only; the result local must have that class.
+                cls, bits, _ = ty_info(intr[2], gterms)
+                size = {'1': 1, '2': 2, '4': 4, '8': 8, 'b': 1, 'p': 8}.get(cls)
+                if size is None or intr[1] not in ('AcquireRelease', 'SeqCst'):
+                    raise Unsupported('intrinsic %r' % (intr,))
+                if len(args) != 2 or ltypes[dst][0] != cls:
+                    raise Unsupported('intrinsic %r: %d operands into a %r local' % (intr, len(args), ltypes[dst][0]))
+                p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                v = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
+                self.emit('rt_swap(&l%d, %s, %s, %d, \'%s\');' % (dst, p, v, size, cls), ind)
             elif intr[0] == 'Transmute':
                 # Transmute(from, to): the operand's bytes reread at `to`; the sizes must match
                 Lf, Lt = self.layout(intr[1], gterms), self.layout(intr[2], gterms)

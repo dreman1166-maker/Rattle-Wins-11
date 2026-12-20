@@ -1,0 +1,6 @@
+#![dialect(Rust)]
+
+fn main() {
+    let x: u64 = 6 * 7;
+    if x == 42 { std::process::exit(0); } else { std::process::exit(1); }
+}

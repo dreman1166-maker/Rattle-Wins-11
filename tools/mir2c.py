@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""mir2c.py - M1 prototype: Rattle binary MIR (from `rattle mir`) -> C for native Windows x64.
+
+Parses the crate's MIR file plus the prebuilt library bodies (*.rtb, used only to map
+callee ids to names), lowers the crate's own functions to C, and binds a small set of
+std boundary functions to Win32 shims in rattle_win_rt.h. Anything outside the M1
+subset is refused with a clear error instead of guessed.
+"""
+import sys, os, struct
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mirdump as M
+import bodiesdump as B
+
+class Unsupported(Exception):
+    pass
+
+def load_names(libdir):
+    names = {}
+    for lib in ['core', 'access', 'alloc', 'os', 'heap', 'global', 'std']:
+        p = os.path.join(libdir, lib + '.rtb')
+        if not os.path.exists(p):
+            continue
+        h, fns, ds, roots, foreign, linked, pos, n = B.parse_bodies(p)
+        for i, name, hdr, src in fns + linked:
+            names[i] = name
+        for i, name, data in ds:
+            names[i] = name
+    return names
+
+def ty_info(ty, gterms):
+    """Return (cls, bits, signed) for a MIR type. cls: scalar code or 'A' aggregate or 'p'."""
+    if isinstance(ty, str) and ty.startswith('Term('):
+        idx = int(ty[5:-1])
+        if idx >= len(gterms):
+            raise Unsupported('term index %d out of range' % idx)
+        t = gterms[idx]
+        if t[0] == 'Type':
+            return ty_info(t[1], gterms)
+        if t[0] in ('FixedArray', 'Named', 'Array', 'MaybeUninit'):
+            return ('A', 0, False)
+        raise Unsupported('term %r' % (t,))
+    if ty == 'Unit': return ('u', 0, False)
+    if ty == 'Bool': return ('b', 1, False)
+    if ty in ('Usize',): return ('8', 64, False)
+    if ty in ('Isize',): return ('8', 64, True)
+    if ty in ('RawPointer', 'NonNull'): return ('p', 64, False)
+    if ty.startswith('Int('):
+        it = ty[4:-1]
+        bits = int(it[1:])
+        return (str(bits // 8), bits, it[0] == 'I')
+    raise Unsupported('type %r' % (ty,))
+
+BINOPS = {'Add': 'OP_ADD', 'Sub': 'OP_SUB', 'Mul': 'OP_MUL', 'Div': 'OP_DIV', 'Rem': 'OP_REM',
+          'BitAnd': 'OP_AND', 'BitOr': 'OP_OR', 'BitXor': 'OP_XOR', 'Shl': 'OP_SHL', 'Shr': 'OP_SHR',
+          'Eq': 'OP_EQ', 'Ne': 'OP_NE', 'Lt': 'OP_LT', 'Le': 'OP_LE', 'Gt': 'OP_GT', 'Ge': 'OP_GE'}
+
+SHIMS = {
+    'std::rt::enter_main': ('rt_call_enter_main', 1),
+    'std::rt::leave_main': ('rt_call_leave_main', 2),
+    'std::process::exit': ('rt_call_exit', 1),
+    'core::panicking::failed_operator_at': ('rt_call_failed_operator', 0),
+    'core::str::impl-RefStr-a::as_bytes': ('rt_call_as_bytes', 2),
+    'std::io::streams::stdout': ('rt_call_stdout', 1),
+    'std::io::streams::impl-Write-for-Stdout::write_all': ('rt_call_write_all', 3),
+    'std::io::streams::Stdout::impl-Drop::drop': ('rt_call_drop', 2),
+    'std::process::impl-ExitCode::SUCCESS': ('rt_call_exitcode_success', 1),
+    'std::process::impl-Termination-for-Result-T-E::report': ('rt_call_report', 2),
+    'std::process::impl-ExitCode::to_u8': ('rt_call_exitcode_to_u8', 2),
+}
+
+class Gen:
+    def __init__(self, mir, names):
+        header, depth, foreign, crates, pos, n = M.parse_mir(mir)
+        self.header = header
+        fns, decls = crates[0]
+        self.names = dict(names)
+        self.funcs = {}
+        for i, name, data in fns:
+            self.names[i] = name
+            self.funcs[i] = (name, M.function(data))
+        self.statics = {}
+        self.static_inits = []
+        for i, name, data in decls:
+            self.names[i] = name
+            d = M.declaration(data)[0]
+            if d[0] == 'Static':
+                self.statics[d[1]] = (name, d)
+        self.crate = None
+        self.lines = []
+        self.tmp = 0
+
+    def static_bytes(self, d):
+        init = d[4]
+        if init[0] == 'Aggregate':
+            out = bytearray()
+            for c in init[3]:
+                if c[0] == 'Bytes':
+                    out += c[1]
+                elif c[0] == 'Scalar':
+                    t = c[1]
+                    if t.startswith('Int(U64)') or t in ('Usize',):
+                        out += struct.pack('<Q', c[2] & ((1 << 64) - 1))
+                    elif t == 'Int(U8)':
+                        out += bytes([c[2] & 0xff])
+                    else:
+                        raise Unsupported('static scalar %r' % (t,))
+                else:
+                    raise Unsupported('static constant %r' % (c[0],))
+            return bytes(out)
+        if init[0] == 'Scalar':
+            return struct.pack('<Q', init[2] & ((1 << 64) - 1))
+        raise Unsupported('static init %r' % (init[0],))
+
+    def emit(self, s, ind):
+        self.lines.append('    ' * ind + s)
+
+    def operand(self, op, ltypes, gterms):
+        if op[0] == 'Copy':
+            return 'l%d' % op[1]
+        if op[0] == 'Const':
+            return None
+        if op[0] == 'Wide':
+            raise Unsupported('wide constant')
+        raise Unsupported('operand %r' % (op,))
+
+    def operand_expr_setup(self, op, ltypes, gterms, ind, tag):
+        """Return a C expression naming an rv_t for the operand; emits a temp for constants."""
+        if op[0] == 'Copy':
+            return '&l%d' % op[1]
+        if op[0] == 'Const':
+            self.tmp += 1
+            name = 'k%d_%d' % (tag, self.tmp)
+            self.emit('rv_t %s; rt_scalar(&%s, %dULL);' % (name, name, op[2] & ((1 << 64) - 1)), ind)
+            return '&' + name
+        raise Unsupported('operand %r' % (op,))
+
+    def operand_cls(self, op, ltypes, gterms):
+        if op[0] == 'Copy':
+            return ltypes[op[1]][0]
+        return ty_info(op[1], gterms)[0]
+
+    def place(self, pl, ltypes, gterms, ind):
+        ptr, ty, projs = pl[1], pl[2], pl[3]
+        base = self.operand_expr_setup(ptr, ltypes, gterms, ind, 7)
+        fields = []
+        for pr in projs:
+            if pr[0] == 'Field':
+                fields.append(pr[2])
+            else:
+                raise Unsupported('projection %r' % (pr[0],))
+        self.tmp += 1
+        nm = 'pl%d' % self.tmp
+        arr = ', '.join(str(f) for f in fields) or '0'
+        self.emit('rv_t %s; { static const uint32_t ff[] = {%s}; rt_place(&%s, %s, 0, ff, %d); }' % (nm, arr, nm, base, len(fields)), ind)
+        return nm
+
+    def body(self, stmts, ctx, ind):
+        for s in stmts:
+            self.stmt(s, ctx, ind)
+
+    def stmt(self, s, ctx, ind):
+        k = s[0]
+        ltypes, gterms = ctx['ltypes'], ctx['gterms']
+        if k == 'Assign':
+            dst, rv = s[1], s[2]
+            self.rvalue(dst, rv, ctx, ind)
+        elif k == 'Call':
+            dst, fr, args = s[1], s[2], s[3]
+            if fr[0] != 'Function':
+                raise Unsupported('call through %s' % fr[0])
+            callee = self.names.get(fr[1])
+            argexprs = [self.operand_expr_setup(a, ltypes, gterms, ind, 3) for a in args]
+            if fr[1] in self.funcs:
+                self.emit('fn_%x(&l%d%s);' % (fr[1], dst, ''.join(', ' + a for a in argexprs)), ind)
+            elif callee in SHIMS:
+                fn, arity = SHIMS[callee]
+                if fn == 'rt_call_exit' or fn == 'rt_call_failed_operator':
+                    if fn == 'rt_call_exit':
+                        self.emit('rt_call_exit(%s);' % argexprs[0], ind)
+                    else:
+                        self.emit('rt_call_failed_operator();', ind)
+                elif fn in ('rt_call_enter_main', 'rt_call_stdout', 'rt_call_exitcode_success'):
+                    self.emit('%s(&l%d);' % (fn, dst), ind)
+                elif fn == 'rt_call_drop':
+                    self.emit('rt_call_drop(&l%d);' % dst, ind)
+                else:
+                    self.emit('%s(&l%d, %s);' % (fn, dst, argexprs[-1] if fn != 'rt_call_leave_main' else argexprs[0]), ind)
+            else:
+                raise Unsupported('call to %s (%s) is outside the M1 boundary shims' % (callee, hex(fr[1])))
+        elif k == 'Store':
+            pl, val = s[1], s[2]
+            nm = self.place(pl, ltypes, gterms, ind)
+            v = self.operand_expr_setup(val, ltypes, gterms, ind, 4)
+            self.emit('rt_store(&%s, %s, \'%s\');' % (nm, v, self.operand_cls(val, ltypes, gterms)), ind)
+        elif k == 'Cond':
+            c = self.operand_expr_setup(s[1], ltypes, gterms, ind, 5)
+            self.emit('if (rt_get_bits(%s) & 1) {' % c, ind)
+            self.body(s[2], ctx, ind + 1)
+            self.emit('} else {', ind)
+            self.body(s[3], ctx, ind + 1)
+            self.emit('}', ind)
+        elif k == 'Switch':
+            c = self.operand_expr_setup(s[1], ltypes, gterms, ind, 5)
+            self.emit('switch (rt_get_bits(%s)) {' % c, ind)
+            for arm in s[2]:
+                for key in arm[1]:
+                    self.emit('case %d:' % key, ind)
+                self.emit('{', ind)
+                self.body(arm[2], ctx, ind + 1)
+                self.emit('break;', ind + 1)
+                self.emit('}', ind)
+            self.emit('default: {', ind)
+            self.body(s[3], ctx, ind + 1)
+            self.emit('break;', ind + 1)
+            self.emit('}', ind)
+            self.emit('}', ind)
+        elif k == 'Block':
+            ctx['depth'].append('block')
+            n = len(ctx['depth'])
+            self.emit('{ /* block %d */' % n, ind)
+            self.body(s[1], ctx, ind + 1)
+            self.emit('blk_%d_%d: ;' % (ctx['id'], n), ind)
+            self.emit('}', ind)
+            ctx['depth'].pop()
+        elif k == 'Loop':
+            ctx['depth'].append('loop')
+            n = len(ctx['depth'])
+            self.emit('for (;;) { /* loop %d */' % n, ind)
+            self.body(s[1], ctx, ind + 1)
+            self.emit('}', ind)
+            self.emit('blk_%d_%d: ;' % (ctx['id'], n), ind)
+            ctx['depth'].pop()
+        elif k == 'Exit':
+            n = s[1]
+            depth = ctx['depth']
+            if n >= len(depth):
+                raise Unsupported('exit %d beyond nesting' % n)
+            target = len(depth) - n
+            kind = depth[target - 1]
+            if kind == 'loop' and n == 0:
+                self.emit('break;', ind)
+            elif kind == 'loop':
+                self.emit('goto blk_%d_%d;' % (ctx['id'], target), ind)
+            else:
+                self.emit('goto blk_%d_%d;' % (ctx['id'], target), ind)
+        elif k == 'Return':
+            v = self.operand_expr_setup(s[1], ltypes, gterms, ind, 6)
+            self.emit('rt_copy(ret, %s); return;' % v, ind)
+        elif k == 'WithStorage':
+            local, ty, inner = s[1], s[2], s[3]
+            cls = ty_info(ty, gterms)
+            size = 128 if cls[0] == 'A' else max(rt_size(cls), 1)
+            self.emit('{ uint64_t save_%d;' % local, ind)
+            self.emit('rt_with_storage_begin(&l%d, %d, 16, &save_%d);' % (local, size, local), ind + 1)
+            self.body(inner, ctx, ind + 1)
+            self.emit('rt_with_storage_end(save_%d);' % local, ind + 1)
+            self.emit('}', ind)
+        elif k == 'Unreachable':
+            self.emit('rt_panic("unreachable");', ind)
+        elif k == 'Abort':
+            self.emit('rt_panic("abort");', ind)
+        else:
+            raise Unsupported('statement %s' % k)
+
+    def rvalue(self, dst, rv, ctx, ind):
+        ltypes, gterms = ctx['ltypes'], ctx['gterms']
+        k = rv[0]
+        if k == 'Operand':
+            v = self.operand_expr_setup(rv[1], ltypes, gterms, ind, 1)
+            self.emit('rt_copy(&l%d, %s);' % (dst, v), ind)
+        elif k == 'Binary':
+            op = rv[1]
+            name = op[0]
+            if name not in BINOPS:
+                raise Unsupported('binary op %s' % name)
+            mode = op[1] if len(op) > 1 else 'Strict'
+            cls, bits, signed = ty_info(rv[2], gterms)
+            if name in ('Eq', 'Ne', 'Lt', 'Le', 'Gt', 'Ge'):
+                pass
+            a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
+            b = self.operand_expr_setup(rv[4], ltypes, gterms, ind, 1)
+            self.emit('rt_binary(&l%d, %s, %d, %d, %d, %s, %s);' % (dst, BINOPS[name], 1 if mode == 'Wrapping' else 0, bits or 64, 1 if signed else 0, a, b), ind)
+        elif k == 'Unary':
+            op = rv[1]
+            opname = op if isinstance(op, str) else op[0]
+            cls, bits, signed = ty_info(rv[2], gterms)
+            a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
+            if opname != 'Not':
+                raise Unsupported('unary op %s' % opname)
+            self.emit('rt_not(&l%d, %d, %d, %s);' % (dst, bits or 64, 1 if cls == 'b' else 0, a), ind)
+        elif k in ('Cast', 'TruncatingCast'):
+            f = ty_info(rv[1], gterms); t = ty_info(rv[2], gterms)
+            a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
+            if t[0] == 'p' or f[0] == 'p':
+                self.emit('rt_copy(&l%d, %s); l%d.addr = rt_get_bits(&l%d) ? rt_get_bits(&l%d) : l%d.addr;' % (dst, a, dst, dst, dst, dst), ind)
+            else:
+                self.emit('rt_cast(&l%d, %d, %d, %d, %s);' % (dst, f[1] or 64, 1 if f[2] else 0, t[1] or 64, a), ind)
+        elif k == 'StaticPointer':
+            sid = rv[1]
+            if sid not in self.statics:
+                # could be the static's declaration id rather than its inner id
+                raise Unsupported('static %s not found' % hex(sid))
+            self.emit('rt_static_ptr(&l%d, &st_%x, sizeof st_%x);' % (dst, sid, sid), ind)
+        elif k == 'ConstValue':
+            t = gterms[rv[1]]
+            if t[0] != 'Const':
+                raise Unsupported('ConstValue of %r' % (t,))
+            self.emit('rt_scalar(&l%d, %dULL);' % (dst, t[1]), ind)
+        elif k == 'Construct':
+            fields = rv[3]
+            exprs = [self.operand_expr_setup(f, ltypes, gterms, ind, 2) for f in fields]
+            clss = ''.join(self.operand_cls(f, ltypes, gterms) for f in fields)
+            is_array = 0
+            t = rv[1]
+            if isinstance(t, str) and t.startswith('Term('):
+                tt = gterms[int(t[5:-1])]
+                if tt[0] in ('FixedArray', 'Array'):
+                    is_array = 1
+            n = len(fields)
+            arr = ', '.join(exprs) if exprs else '0'
+            self.emit('{ rv_t* fs[] = {%s}; rt_construct(&l%d, %d, fs, "%s", %d, %d); }' % (arr, dst, rv[2], clss, n, is_array), ind)
+        elif k == 'Extract':
+            src = self.operand_expr_setup(rv[1], ltypes, gterms, ind, 2)
+            self.emit('rt_extract(&l%d, %s, %d, %d, \'%s\');' % (dst, src, rv[2], rv[3], ltypes[dst][0]), ind)
+        elif k == 'VariantOf':
+            src = self.operand_expr_setup(rv[1], ltypes, gterms, ind, 2)
+            self.emit('rt_variant_of(&l%d, %s);' % (dst, src), ind)
+        elif k == 'VariantAt':
+            nm = self.place(rv[1], ltypes, gterms, ind)
+            self.emit('rt_variant_at(&l%d, &%s);' % (dst, nm), ind)
+        elif k == 'AddressOf':
+            nm = self.place(rv[1], ltypes, gterms, ind)
+            self.emit('rt_addr_of(&l%d, &%s);' % (dst, nm), ind)
+        elif k == 'Intrinsic':
+            intr, args = rv[1], rv[2]
+            if intr[0] == 'Wide' and intr[1] in ('OverflowingAdd', 'OverflowingSub', 'OverflowingMul'):
+                cls, bits, signed = ty_info(intr[2], gterms)
+                a = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                b = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
+                opn = {'OverflowingAdd': 'OP_ADD', 'OverflowingSub': 'OP_SUB', 'OverflowingMul': 'OP_MUL'}[intr[1]]
+                self.emit('rt_overflowing(&l%d, %s, %d, %d, %s, %s);' % (dst, opn, bits or 64, 1 if signed else 0, a, b), ind)
+            else:
+                raise Unsupported('intrinsic %r' % (intr,))
+        elif k == 'Load':
+            nm = self.place(rv[1], ltypes, gterms, ind)
+            self.emit('rt_load(&l%d, &%s, \'%s\');' % (dst, nm, ltypes[dst][0]), ind)
+        else:
+            raise Unsupported('rvalue %s' % k)
+
+    def function(self, fid):
+        name, f = self.funcs[fid]
+        if f['entry'] != 'Start':
+            raise Unsupported('coroutine entry in %s' % name)
+        gterms = f['generics'][1]
+        ltypes = [ty_info(t, gterms) for t in f['params']] + [ty_info(t, gterms) for t in f['vars']]
+        self.lines = []
+        nloc = len(ltypes)
+        self.emit('/* %s */' % name, 0)
+        self.emit('static void fn_%x(rv_t* ret%s) {' % (fid, ''.join(', const rv_t* a%d' % i for i in range(len(f['params'])))), 0)
+        self.emit('rv_t %s;' % ', '.join('l%d' % i for i in range(max(nloc, 1))), 1)
+        self.emit('memset(&%s, 0, sizeof l0);' % 'l0', 1)
+        for i in range(1, nloc):
+            self.emit('memset(&l%d, 0, sizeof l%d);' % (i, i), 1)
+        for i in range(len(f['params'])):
+            self.emit('rt_copy(&l%d, a%d);' % (i, i), 1)
+        ctx = {'ltypes': ltypes, 'gterms': gterms, 'depth': [], 'id': fid}
+        self.body(f['body'], ctx, 1)
+        self.emit('}', 0)
+        return '\n'.join(self.lines)
+
+    def generate(self):
+        out = ['/* generated by mir2c.py from %s - unverified M1 prototype */' % self.header,
+               '#include "rattle_win_rt.h"', '']
+        for sid, (name, d) in self.statics.items():
+            data = self.static_bytes(d)
+            if not data:
+                data = bytes(8)
+            out.append('static const uint8_t st_%x[%d] = {%s}; /* %s */' % (sid, len(data), ', '.join(str(b) for b in data), name))
+        out.append('')
+        ids = list(self.funcs.keys())
+        for fid in ids:
+            name = self.funcs[fid][0]
+            nparams = len(self.funcs[fid][1]['params'])
+            out.append('static void fn_%x(rv_t* ret%s);' % (fid, ''.join(', const rv_t* a%d' % i for i in range(nparams))))
+        out.append('')
+        main_id = None
+        for fid in ids:
+            name = self.funcs[fid][0]
+            if name.startswith('global::'):
+                continue
+            out.append(self.function(fid))
+            out.append('')
+            if name.endswith('::main'):
+                main_id = fid
+        if main_id is None:
+            raise Unsupported('no main')
+        out.append('void rattle_user_main(void) { rv_t r; memset(&r, 0, sizeof r); fn_%x(&r); rt_finish(&r); }' % main_id)
+        return '\n'.join(out) + '\n'
+
+def rt_size(cls):
+    c = cls[0]
+    return {'u': 0, 'b': 1, '1': 1, '2': 2, '4': 4}.get(c, 8)
+
+if __name__ == '__main__':
+    mir, libdir, out = sys.argv[1], sys.argv[2], sys.argv[3]
+    try:
+        g = Gen(mir, load_names(libdir))
+        src = g.generate()
+    except Unsupported as e:
+        sys.stderr.write('mir2c: unsupported: %s\n' % e)
+        sys.exit(3)
+    open(out, 'w', newline='\n').write(src)
+    print('mir2c: wrote', out)

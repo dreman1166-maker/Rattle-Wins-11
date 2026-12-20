@@ -1,0 +1,19 @@
+// Pure compute: iterative fibonacci, exit code = fib(10) = 55
+#![dialect(Rust)]
+
+fn fib(n: u64) -> u64 {
+    let mut a: u64 = 0;
+    let mut b: u64 = 1;
+    let mut i: u64 = 0;
+    while i < n {
+        let t = a + b;
+        a = b;
+        b = t;
+        i = i + 1;
+    }
+    a
+}
+
+fn main() {
+    std::process::exit(fib(10) as i32);
+}

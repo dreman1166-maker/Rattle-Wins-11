@@ -1,0 +1,370 @@
+/* rattle_win_rt.h - minimal Win32 runtime for the M1 Rattle MIR -> C backend.
+ * Uses kernel32.dll only (no CRT): GetStdHandle, WriteFile, ExitProcess.
+ * Build: cl /nologo /O2 prog.c /link /NODEFAULTLIB /ENTRY:rattle_start kernel32.lib
+ */
+#ifndef RATTLE_WIN_RT_H
+#define RATTLE_WIN_RT_H
+#include <stdint.h>
+
+typedef void* HANDLE;
+typedef unsigned long DWORD;
+typedef int BOOL;
+__declspec(dllimport) HANDLE __stdcall GetStdHandle(DWORD nStdHandle);
+__declspec(dllimport) BOOL __stdcall WriteFile(HANDLE h, const void* buf, DWORD n, DWORD* written, void* overlapped);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned int code);
+__declspec(dllimport) DWORD __stdcall GetLastError(void);
+
+#define RT_STD_OUTPUT ((DWORD)-11)
+#define RT_STD_ERROR  ((DWORD)-12)
+#define RT_MAX_FIELDS 16
+#define RT_VAL_BYTES 128
+
+typedef struct {
+    uint8_t b[RT_VAL_BYTES]; /* scalar bits, or inline bytes of an aggregate */
+    uint64_t addr;           /* address of the bytes for aggregates and pointers */
+    uint16_t var;            /* variant index */
+    uint8_t nfields;         /* number of fields in this variant's value */
+    uint8_t indirect;        /* 1 if the value lives in memory (array, storage) */
+    uint16_t foff[RT_MAX_FIELDS];
+    uint16_t fsize[RT_MAX_FIELDS];
+} rv_t;
+
+void* memcpy(void* d, const void* s, uint64_t n);
+void* memset(void* d, int c, uint64_t n);
+/* no-CRT implementations (also used when the compiler does not inline the intrinsic) */
+#pragma function(memcpy, memset)
+void* memcpy(void* d, const void* s, uint64_t n) { volatile uint8_t* dd = (volatile uint8_t*)d; const volatile uint8_t* ss = (const volatile uint8_t*)s; for (uint64_t i = 0; i < n; i++) dd[i] = ss[i]; return d; }
+void* memset(void* d, int c, uint64_t n) { volatile uint8_t* dd = (volatile uint8_t*)d; for (uint64_t i = 0; i < n; i++) dd[i] = (uint8_t)c; return d; }
+
+static void rt_write(DWORD which, const void* buf, uint64_t n) {
+    HANDLE h = GetStdHandle(which);
+    DWORD done = 0;
+    while (n > 0) {
+        DWORD chunk = n > 0x7fffffffULL ? 0x7fffffffU : (DWORD)n;
+        if (!WriteFile(h, buf, chunk, &done, 0) || done == 0) break;
+        buf = (const uint8_t*)buf + done;
+        n -= done;
+    }
+}
+static uint64_t rt_strlen(const char* s) { uint64_t n = 0; while (s[n]) n++; return n; }
+static void rt_puts(const char* s) { rt_write(RT_STD_ERROR, s, rt_strlen(s)); }
+
+static uint8_t rt_mem[64u << 20];
+static uint64_t rt_bump = 4096;
+static uint64_t rt_main_result = 0;
+static uint16_t rt_variant_hint = 0;
+
+static uint64_t rt_down(uint64_t a, uint64_t align) { return a & ~(align - 1); }
+static uint64_t rt_up(uint64_t a, uint64_t align) { return (a + align - 1) & ~(align - 1); }
+
+static uint64_t rt_load_int(uint64_t addr, uint32_t size) {
+    uint64_t v = 0;
+    memcpy(&v, (const void*)(uintptr_t)addr, size > 8 ? 8 : size);
+    return v;
+}
+static void rt_store_int(uint64_t addr, uint64_t v, uint32_t size) {
+    memcpy((void*)(uintptr_t)addr, &v, size > 8 ? 8 : size);
+}
+static uint64_t rt_get_bits(const rv_t* v) {
+    uint64_t x = 0;
+    memcpy(&x, v->b, 8);
+    return x;
+}
+static void rt_set_bits(rv_t* v, uint64_t x) { memcpy(v->b, &x, 8); }
+
+static uint64_t rt_align_of(char cls);
+static uint64_t rt_size_of(char cls);
+
+/* Scalars: cls is the width code: '1','2','4','8' bytes; 'b' bool; 'u' unit; 'p' pointer. */
+static uint64_t rt_size_of(char cls) {
+    switch (cls) {
+        case 'u': return 0;
+        case 'b': case '1': return 1;
+        case '2': return 2;
+        case '4': return 4;
+        default: return 8;
+    }
+}
+static uint64_t rt_align_of(char cls) { uint64_t s = rt_size_of(cls); return s ? s : 1; }
+
+static void rt_scalar(rv_t* d, uint64_t bits) {
+    memset(d, 0, sizeof *d);
+    rt_set_bits(d, bits);
+}
+
+/* A static whose bytes are the given data: the value is the address itself (pointer to the static). */
+static void rt_static_ptr(rv_t* d, const void* data, uint64_t len) {
+    memset(d, 0, sizeof *d);
+    d->addr = (uint64_t)(uintptr_t)data;
+    (void)len;
+}
+
+static void rt_addr_of(rv_t* d, const rv_t* place_ptr) {
+    memset(d, 0, sizeof *d);
+    d->addr = place_ptr->addr;
+    rt_set_bits(d, place_ptr->addr);
+}
+
+/* Build an aggregate from field values. Layout: fields in order, each aligned to its size. */
+static void rt_construct(rv_t* d, uint32_t variant, rv_t* const* f, const char* cls, int n, int as_array) {
+    uint64_t size = 0, align = 1;
+    uint64_t fsz[RT_MAX_FIELDS], foff[RT_MAX_FIELDS];
+    int i;
+    for (i = 0; i < n; i++) {
+        uint64_t s, a;
+        if (cls[i] == 'A') { /* aggregate field: take its recorded extent */
+            s = f[i]->indirect ? 0 : 0;
+            s = 0;
+            {
+                int k;
+                for (k = 0; k < f[i]->nfields; k++) {
+                    uint64_t end = (uint64_t)f[i]->foff[k] + f[i]->fsize[k];
+                    if (end > s) s = end;
+                }
+                if (f[i]->nfields == 0) s = 0;
+            }
+            a = 1;
+            for (a = 8; a > 1; a /= 2) { if (s % a == 0) break; }
+        } else {
+            s = rt_size_of(cls[i]);
+            a = rt_align_of(cls[i]);
+        }
+        size = rt_up(size, a);
+        foff[i] = size;
+        fsz[i] = s;
+        size += s;
+        if (a > align) align = a;
+    }
+    size = rt_up(size, align);
+    if (as_array && n > 0) { /* arrays: no padding between equal elements */
+        for (i = 0; i < n; i++) { foff[i] = (uint64_t)i * fsz[0]; }
+        size = (uint64_t)n * fsz[0];
+    }
+    memset(d, 0, sizeof *d);
+    d->var = (uint16_t)variant;
+    d->nfields = (uint8_t)n;
+    for (i = 0; i < n; i++) { d->foff[i] = (uint16_t)foff[i]; d->fsize[i] = (uint16_t)fsz[i]; }
+    /* store bytes inline */
+    for (i = 0; i < n; i++) {
+        if (foff[i] + fsz[i] > RT_VAL_BYTES) { rt_puts("rattle-win: aggregate too large\n"); ExitProcess(101); }
+        if (cls[i] == 'A') memcpy(d->b + foff[i], f[i]->indirect ? (const void*)(uintptr_t)f[i]->addr : f[i]->b, fsz[i]);
+        else if (cls[i] == 'p') rt_store_int((uint64_t)(uintptr_t)(d->b + foff[i]), f[i]->addr ? f[i]->addr : rt_get_bits(f[i]), (uint32_t)fsz[i]);
+        else memcpy(d->b + foff[i], f[i]->b, fsz[i]);
+    }
+    d->addr = (uint64_t)(uintptr_t)d->b;
+    (void)align;
+}
+
+static const uint8_t* rt_bytes(const rv_t* v) {
+    return v->indirect ? (const uint8_t*)(uintptr_t)v->addr : v->b;
+}
+
+static void rt_extract(rv_t* d, const rv_t* src, uint32_t variant, uint32_t field, char cls) {
+    uint64_t off, size;
+    const uint8_t* base = rt_bytes(src);
+    if (field >= src->nfields) { rt_puts("rattle-win: bad field extract\n"); ExitProcess(102); }
+    off = src->foff[field];
+    size = src->fsize[field];
+    memset(d, 0, sizeof *d);
+    if (cls == 'A') {
+        d->indirect = 1;
+        d->addr = (uint64_t)(uintptr_t)(base + off);
+        d->nfields = 0;
+    } else if (cls == 'p') {
+        d->addr = rt_load_int((uint64_t)(uintptr_t)(base + off), (uint32_t)size);
+        rt_set_bits(d, d->addr);
+    } else {
+        memcpy(d->b, base + off, size > 8 ? 8 : size);
+    }
+    (void)variant;
+}
+
+static void rt_variant_of(rv_t* d, const rv_t* src) {
+    rt_scalar(d, src->var);
+}
+
+static void rt_variant_at(rv_t* d, const rv_t* ptr) {
+    /* pointer to an enum in memory: variant recorded in the hint set by the last store */
+    rt_scalar(d, rt_variant_hint);
+}
+
+static void rt_place(rv_t* d, const rv_t* ptr, uint32_t variant, const uint32_t* fields, int nf) {
+    uint64_t a = ptr->addr ? ptr->addr : rt_get_bits(ptr);
+    int i;
+    memset(d, 0, sizeof *d);
+    for (i = 0; i < nf; i++) {
+        /* field offsets are not known from a bare pointer; only field 0 (offset 0) is supported */
+        if (fields[i] != 0) { rt_puts("rattle-win: nonzero field projection through pointer unsupported\n"); ExitProcess(103); }
+    }
+    d->addr = a;
+    d->indirect = 1;
+    (void)variant;
+}
+
+static void rt_load(rv_t* d, const rv_t* place, char cls) {
+    memset(d, 0, sizeof *d);
+    if (cls == 'A') {
+        d->indirect = 1;
+        d->addr = place->addr;
+    } else if (cls == 'p') {
+        d->addr = rt_load_int(place->addr, 8);
+        rt_set_bits(d, d->addr);
+    } else {
+        memcpy(d->b, (const void*)(uintptr_t)place->addr, rt_size_of(cls));
+    }
+}
+
+static void rt_store(const rv_t* place, const rv_t* v, char cls) {
+    if (cls == 'A') {
+        uint64_t s = 0; int k;
+        for (k = 0; k < v->nfields; k++) { uint64_t end = (uint64_t)v->foff[k] + v->fsize[k]; if (end > s) s = end; }
+        if (v->indirect) { /* copy from memory: size unknown, copy recorded extent only */
+            memcpy((void*)(uintptr_t)place->addr, (const void*)(uintptr_t)v->addr, s);
+        } else {
+            memcpy((void*)(uintptr_t)place->addr, v->b, s);
+        }
+        rt_variant_hint = v->var;
+    } else if (cls == 'p') {
+        rt_store_int(place->addr, v->addr ? v->addr : rt_get_bits(v), 8);
+    } else {
+        memcpy((void*)(uintptr_t)place->addr, v->b, rt_size_of(cls));
+    }
+}
+
+static void rt_with_storage_begin(rv_t* d, uint64_t size, uint64_t align, uint64_t* save) {
+    *save = rt_bump;
+    if (align < 1) align = 1;
+    rt_bump = rt_up(rt_bump, align);
+    memset(d, 0, sizeof *d);
+    d->addr = (uint64_t)(uintptr_t)(rt_mem + rt_bump);
+    d->indirect = 1;
+    memset(rt_mem + rt_bump, 0, size);
+    rt_bump += size ? size : 1;
+    if (rt_bump > sizeof rt_mem) { rt_puts("rattle-win: out of memory\n"); ExitProcess(104); }
+}
+static void rt_with_storage_end(uint64_t save) { rt_bump = save; }
+
+static void rt_copy(rv_t* d, const rv_t* s) { memcpy(d, s, sizeof *d); if (!s->indirect && s->addr == (uint64_t)(uintptr_t)s->b) d->addr = (uint64_t)(uintptr_t)d->b; }
+
+/* ---- arithmetic ---- */
+static uint64_t rt_mask(uint32_t bits) { return bits >= 64 ? ~0ULL : ((1ULL << bits) - 1); }
+static int64_t rt_sext(uint64_t v, uint32_t bits) {
+    if (bits >= 64) return (int64_t)v;
+    uint64_t m = 1ULL << (bits - 1);
+    v &= rt_mask(bits);
+    return (int64_t)((v ^ m) - m);
+}
+static void rt_panic(const char* what) { rt_puts("rattle-win: panic: "); rt_puts(what); rt_puts("\n"); ExitProcess(134); }
+
+enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE };
+
+static void rt_binary(rv_t* d, int op, int mode_wrap, uint32_t bits, int is_signed, const rv_t* a, const rv_t* b) {
+    uint64_t x = rt_get_bits(a) & rt_mask(bits), y = rt_get_bits(b) & rt_mask(bits), r = 0;
+    uint64_t m = rt_mask(bits);
+    switch (op) {
+    case OP_ADD: r = (x + y) & m; if (!mode_wrap) { if (is_signed ? ((rt_sext(x,bits) + rt_sext(y,bits)) != rt_sext(r,bits)) : (r < x)) rt_panic("add overflow"); } break;
+    case OP_SUB: r = (x - y) & m; if (!mode_wrap) { if (is_signed ? ((rt_sext(x,bits) - rt_sext(y,bits)) != rt_sext(r,bits)) : (x < y)) rt_panic("sub overflow"); } break;
+    case OP_MUL: r = (x * y) & m; if (!mode_wrap) { if (is_signed) { int64_t p = rt_sext(x,bits) * rt_sext(y,bits); if (p != rt_sext(r,bits)) rt_panic("mul overflow"); } else if (x && (r / x) != y) rt_panic("mul overflow"); } break;
+    case OP_DIV: if (!y) rt_panic("divide by zero"); r = is_signed ? (uint64_t)(rt_sext(x,bits) / rt_sext(y,bits)) : x / y; r &= m; break;
+    case OP_REM: if (!y) rt_panic("divide by zero"); r = is_signed ? (uint64_t)(rt_sext(x,bits) % rt_sext(y,bits)) : x % y; r &= m; break;
+    case OP_AND: r = x & y; break;
+    case OP_OR: r = x | y; break;
+    case OP_XOR: r = x ^ y; break;
+    case OP_SHL: r = (x << (y & 63)) & m; break;
+    case OP_SHR: r = is_signed ? (uint64_t)(rt_sext(x,bits) >> (y & 63)) & m : x >> (y & 63); break;
+    case OP_EQ: r = x == y; break;
+    case OP_NE: r = x != y; break;
+    case OP_LT: r = is_signed ? rt_sext(x,bits) < rt_sext(y,bits) : x < y; break;
+    case OP_LE: r = is_signed ? rt_sext(x,bits) <= rt_sext(y,bits) : x <= y; break;
+    case OP_GT: r = is_signed ? rt_sext(x,bits) > rt_sext(y,bits) : x > y; break;
+    case OP_GE: r = is_signed ? rt_sext(x,bits) >= rt_sext(y,bits) : x >= y; break;
+    }
+    rt_scalar(d, r);
+}
+static void rt_not(rv_t* d, uint32_t bits, int is_bool, const rv_t* a) {
+    uint64_t x = rt_get_bits(a);
+    rt_scalar(d, is_bool ? (x ? 0 : 1) : (~x & rt_mask(bits)));
+}
+static void rt_cast(rv_t* d, uint32_t from_bits, int from_signed, uint32_t to_bits, const rv_t* a) {
+    uint64_t x = rt_get_bits(a);
+    if (from_signed) x = (uint64_t)rt_sext(x, from_bits);
+    rt_scalar(d, x & rt_mask(to_bits));
+}
+
+/* ---- std boundary shims (M1) ---- */
+static void rt_call_enter_main(rv_t* d) { memset(d, 0, sizeof *d); }
+static void rt_call_leave_main(rv_t* d, const rv_t* code) { rt_scalar(d, rt_get_bits(code) & 0xff); }
+static void rt_call_exit(const rv_t* code) { ExitProcess((unsigned int)(rt_get_bits(code) & 0xff)); }
+static void rt_call_failed_operator(void) { rt_panic("checked operator failed"); }
+
+/* &str -> &[u8]: same pointer and length */
+static void rt_call_as_bytes(rv_t* d, const rv_t* s) {
+    /* &str is a one-field wrapper around the (ptr, len) pair; &[u8] is that pair */
+    if (s->nfields == 1 && !s->indirect) {
+        const uint8_t* base = s->b + s->foff[0];
+        uint64_t ptr, len;
+        memcpy(&ptr, base, 8);
+        memcpy(&len, base + 8, 8);
+        rv_t p, l, *fs[2];
+        memset(&p, 0, sizeof p); p.addr = ptr; rt_set_bits(&p, ptr);
+        rt_scalar(&l, len);
+        fs[0] = &p; fs[1] = &l;
+        rt_construct(d, 0, fs, "p8", 2, 0);
+        return;
+    }
+    rt_copy(d, s);
+}
+static void rt_call_stdout(rv_t* d) { rt_scalar(d, 0); }
+static void rt_call_drop(rv_t* d) { memset(d, 0, sizeof *d); }
+static void rt_call_exitcode_success(rv_t* d) { memset(d, 0, sizeof *d); d->var = 0; }
+
+/* write_all(&[u8]) -> Result<(), io::Error>: Ok is variant 0 */
+static void rt_call_write_all(rv_t* d, const rv_t* slice) {
+    uint64_t ptr, len;
+    if (slice->nfields < 2) { rt_puts("rattle-win: write_all expected a slice\n"); ExitProcess(105); }
+    ptr = rt_load_int((uint64_t)(uintptr_t)(rt_bytes(slice) + slice->foff[0]), slice->fsize[0]);
+    len = rt_load_int((uint64_t)(uintptr_t)(rt_bytes(slice) + slice->foff[1]), slice->fsize[1]);
+    rt_write(RT_STD_OUTPUT, (const void*)(uintptr_t)ptr, len);
+    memset(d, 0, sizeof *d);
+    d->var = 0;
+    d->nfields = 1; /* Ok(()) has one zero-sized field */
+    d->foff[0] = 0;
+    d->fsize[0] = 0;
+}
+static void rt_call_report(rv_t* d, const rv_t* result) {
+    /* Result<ExitCode, E>: Ok carries the code; Err -> exit 1 */
+    memset(d, 0, sizeof *d);
+    if (result->var != 0) { rt_scalar(d, 1); return; }
+    if (result->nfields >= 1) rt_scalar(d, rt_bytes(result)[result->foff[0]]);
+    else rt_scalar(d, 0);
+}
+
+static void rt_call_exitcode_to_u8(rv_t* d, const rv_t* code) {
+    if (code->nfields >= 1) rt_scalar(d, rt_bytes(code)[code->foff[0]]);
+    else rt_scalar(d, rt_get_bits(code) & 0xff);
+}
+static void rt_overflowing(rv_t* d, int op, uint32_t bits, int is_signed, const rv_t* a, const rv_t* b) {
+    uint64_t x = rt_get_bits(a) & rt_mask(bits), y = rt_get_bits(b) & rt_mask(bits), r = 0, ov = 0;
+    uint64_t m = rt_mask(bits);
+    rv_t *fs[2], v, f;
+    if (op == OP_ADD) { r = (x + y) & m; ov = is_signed ? ((rt_sext(x,bits) + rt_sext(y,bits)) != rt_sext(r,bits)) : (r < x); }
+    else if (op == OP_SUB) { r = (x - y) & m; ov = is_signed ? ((rt_sext(x,bits) - rt_sext(y,bits)) != rt_sext(r,bits)) : (x < y); }
+    else { r = (x * y) & m; if (is_signed) { int64_t p = rt_sext(x,bits) * rt_sext(y,bits); ov = p != rt_sext(r,bits); } else ov = x && (r / x) != y; }
+    rt_scalar(&v, r);
+    rt_scalar(&f, ov);
+    fs[0] = &v; fs[1] = &f;
+    {
+        char cls[3];
+        cls[0] = bits == 8 ? '1' : bits == 16 ? '2' : bits == 32 ? '4' : '8';
+        cls[1] = 'b'; cls[2] = 0;
+        rt_construct(d, 0, fs, cls, 2, 0);
+    }
+}
+static void rt_finish(const rv_t* v) { rt_main_result = rt_get_bits(v) & 0xff; }
+
+void rattle_user_main(void);
+void rattle_start(void) {
+    rattle_user_main();
+    ExitProcess((unsigned int)rt_main_result);
+}
+#endif

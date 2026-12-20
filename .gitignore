@@ -1,0 +1,11 @@
+# generated build output
+out/
+mir/
+__pycache__/
+*.pyc
+*.obj
+*.exe
+# library bodies copied from the WSL toolchain (regenerable, ~9 MB)
+*.rtb
+tools/*.mir
+tools/cg.txt

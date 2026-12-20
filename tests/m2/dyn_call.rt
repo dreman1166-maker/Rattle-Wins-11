@@ -1,0 +1,52 @@
+// M2 targeted regression: trait objects (fs_roundtrip's blocker: std::rt::panic makes a
+// Rvalue::TablePointer, and std::panic::hook::report calls a method whose witness is a
+// TablePart of the run-time table). &dyn Shape calls dispatch on two impls; a supertrait method
+// called through &dyn Named needs a part of the table's witness.
+#![dialect(Rust)]
+
+trait Shape {
+    fn area(&self) -> u32;
+    fn corners(&self) -> u32;
+}
+
+trait Named: Shape {
+    fn code(&self) -> u32;
+}
+
+struct Square(u32);
+struct Rect(u32, u32);
+
+impl Shape for Square {
+    fn area(&self) -> u32 { self.0 * self.0 }
+    fn corners(&self) -> u32 { 4 }
+}
+
+impl Shape for Rect {
+    fn area(&self) -> u32 { self.0 * self.1 }
+    fn corners(&self) -> u32 { 40 }
+}
+
+impl Named for Rect {
+    fn code(&self) -> u32 { 7 }
+}
+
+fn total(shapes: &[&dyn Shape]) -> u32 {
+    let mut t = 0;
+    for s in shapes.iter() {
+        t += s.area() + s.corners();
+    }
+    t
+}
+
+fn named(n: &dyn Named) -> u32 {
+    n.code() + n.area()            // area through the Named object: the Shape part of its witness
+}
+
+fn main() {
+    let s = Square(3);
+    let r = Rect(2, 5);
+    let shapes: [&dyn Shape; 2] = [&s, &r];
+    let a = total(&shapes);        // 9 + 4 + 10 + 40 = 63
+    let b = named(&r);             // 7 + 10 = 17
+    std::process::exit((a + b) as i32);   // 80
+}

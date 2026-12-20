@@ -435,6 +435,41 @@ static void rt_store_sized(const rv_t* place, const rv_t* v, uint32_t size) {
 /* ---- M2: Linux system calls on Win32 (others are -ENOSYS stubs emitted by mir2c) ---- */
 static uint64_t rt_ptr(const rv_t* v) { return v->addr ? v->addr : rt_get_bits(v); }
 
+/* Statement::Bulk: byte ops on [pointer, second, size]; plain accesses, alignment 1.
+   0 CopyBytes(dst, src, n): memmove (overlap allowed). 1 CopyNonoverlapping(dst, src, n):
+   overlapping ranges are UB upstream (OverlappingCopy), so they panic here.
+   2 FillBytes(dst, byte, n): memset. 3 CompareBytes(a, b, n) -> i8 -1/0/1 by unsigned bytes.
+   The result local is () for 0-2 and i8 for 3 (stored at its 8-bit width). */
+static void rt_bulk(rv_t* d, int op, const rv_t* p, const rv_t* q, const rv_t* size) {
+    uint64_t n = rt_get_bits(size), i;
+    volatile uint8_t* a = (volatile uint8_t*)(uintptr_t)rt_ptr(p);
+    int64_t r = 0;
+    switch (op) {
+    case 0:
+    case 1: {
+        const volatile uint8_t* s = (const volatile uint8_t*)(uintptr_t)rt_ptr(q);
+        uint64_t ad = (uint64_t)(uintptr_t)a, as = (uint64_t)(uintptr_t)s;
+        if (op == 1 && n && ad < as + n && as < ad + n) rt_panic("overlapping copy");
+        if (ad <= as) { for (i = 0; i < n; i++) a[i] = s[i]; }
+        else { for (i = n; i > 0; i--) a[i - 1] = s[i - 1]; }
+        break;
+    }
+    case 2: {
+        uint8_t byte = (uint8_t)(rt_get_bits(q) & 0xff);
+        for (i = 0; i < n; i++) a[i] = byte;
+        break;
+    }
+    case 3: {
+        const volatile uint8_t* b = (const volatile uint8_t*)(uintptr_t)rt_ptr(q);
+        for (i = 0; i < n; i++) if (a[i] != b[i]) { r = a[i] < b[i] ? -1 : 1; break; }
+        rt_scalar(d, (uint64_t)r & 0xff);
+        return;
+    }
+    default: rt_panic("bulk op");
+    }
+    rt_scalar(d, 0);
+}
+
 /* transmute: the source's bytes (size_of(from) == size_of(to)) reread as the target class.
    A pointer source keeps its address in .addr, so it is spilled to 8 bytes first. */
 static void rt_transmute(rv_t* d, const rv_t* src, char scls, uint32_t size, char dcls) {

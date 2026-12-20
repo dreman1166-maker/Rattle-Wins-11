@@ -310,6 +310,19 @@ class Gen:
                     self.emit('%s(&l%d, %s);' % (fn, dst, argexprs[-1] if fn != 'rt_call_leave_main' else argexprs[0]), ind)
             else:
                 raise Unsupported('call to %s (%s): no body in the crate or the library .rtb files' % (callee, hex(fid)))
+        elif k == 'Bulk':
+            # Bulk(local, op, [pointer, second, size]): 0 CopyBytes, 1 CopyNonoverlapping,
+            # 2 FillBytes, 3 CompareBytes; result () for 0-2, i8 for 3
+            dst, op, args = s[1], s[2], s[3]
+            if op not in (0, 1, 2, 3):
+                raise Unsupported('bulk op %r' % (op,))
+            if len(args) != 3:
+                raise Unsupported('bulk op %d with %d operands' % (op, len(args)))
+            want = '1' if op == 3 else 'u'
+            if ltypes[dst][0] != want:
+                raise Unsupported('bulk op %d into a %r local' % (op, ltypes[dst][0]))
+            ax = [self.operand_expr_setup(a, ltypes, gterms, ind, 4) for a in args]
+            self.emit('rt_bulk(&l%d, %d, %s, %s, %s);' % (dst, op, ax[0], ax[1], ax[2]), ind)
         elif k == 'Store':
             pl, val = s[1], s[2]
             nm, L = self.place(pl, ltypes, gterms, ind)
@@ -342,34 +355,37 @@ class Gen:
             self.emit('}', ind)
             self.emit('}', ind)
         elif k == 'Block':
-            ctx['depth'].append('block')
-            n = len(ctx['depth'])
-            self.emit('{ /* block %d */' % n, ind)
+            # each Block/Loop scope gets its own label number within the C function: naming
+            # labels by nesting depth made sibling scopes at the same depth collide (C2045)
+            ctx['labels'] += 1
+            lab = ctx['labels']
+            ctx['depth'].append(('block', lab))
+            self.emit('{ /* block %d */' % lab, ind)
             self.body(s[1], ctx, ind + 1)
-            self.emit('blk_%d_%d: ;' % (ctx['id'], n), ind)
+            self.emit('blk_%d_%d: ;' % (ctx['id'], lab), ind)
             self.emit('}', ind)
             ctx['depth'].pop()
         elif k == 'Loop':
-            ctx['depth'].append('loop')
-            n = len(ctx['depth'])
-            self.emit('for (;;) { /* loop %d */' % n, ind)
+            ctx['labels'] += 1
+            lab = ctx['labels']
+            ctx['depth'].append(('loop', lab))
+            self.emit('for (;;) { /* loop %d */' % lab, ind)
             self.body(s[1], ctx, ind + 1)
             self.emit('}', ind)
-            self.emit('blk_%d_%d: ;' % (ctx['id'], n), ind)
+            self.emit('blk_%d_%d: ;' % (ctx['id'], lab), ind)
             ctx['depth'].pop()
         elif k == 'Exit':
             n = s[1]
             depth = ctx['depth']
             if n >= len(depth):
                 raise Unsupported('exit %d beyond nesting' % n)
-            target = len(depth) - n
-            kind = depth[target - 1]
+            kind, lab = depth[len(depth) - 1 - n]
             if kind == 'loop' and n == 0:
                 self.emit('break;', ind)
             elif kind == 'loop':
-                self.emit('goto blk_%d_%d;' % (ctx['id'], target), ind)
+                self.emit('goto blk_%d_%d;' % (ctx['id'], lab), ind)
             else:
-                self.emit('goto blk_%d_%d;' % (ctx['id'], target), ind)
+                self.emit('goto blk_%d_%d;' % (ctx['id'], lab), ind)
         elif k == 'Return':
             v = self.operand_expr_setup(s[1], ltypes, gterms, ind, 6)
             self.emit('rt_copy(ret, %s); return;' % v, ind)
@@ -574,7 +590,8 @@ class Gen:
             self.emit('memset(&l%d, 0, sizeof l%d);' % (i, i), 1)
         for i in range(len(f['params'])):
             self.emit('rt_copy(&l%d, a%d);' % (i, i), 1)
-        ctx = {'ltypes': ltypes, 'gterms': gterms, 'depth': [], 'id': len(self.inst) and list(self.inst).index(key),
+        ctx = {'ltypes': ltypes, 'gterms': gterms, 'depth': [], 'labels': 0,
+               'id': len(self.inst) and list(self.inst).index(key),
                'raw': list(f['params']) + list(f['vars'])}
         self.body(f['body'], ctx, 1)
         self.emit('}', 0)

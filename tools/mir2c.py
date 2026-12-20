@@ -81,6 +81,7 @@ SHIMS = {
 }
 
 RUNTIME_SYSCALLS = {'report', 'exit_group'}  # implemented on Win32 in rattle_win_rt.h
+RT_VAL_BYTES = 128  # must match rattle_win_rt.h: larger aggregates are held by reference
 
 class Gen:
     def __init__(self, mir, names):
@@ -275,6 +276,12 @@ class Gen:
             self.emit('%s.addr += %dULL;' % (nm, off), ind)
         return nm, L
 
+    def own(self, dst, ctx, ind):
+        """After a statement writes local dst: a local larger than an inline value takes the
+        bytes it now refers to into its own buffer (value semantics; see rt_own)."""
+        if dst in ctx['big']:
+            self.emit('rt_own(&l%d, lbuf%d, %d);' % (dst, dst, ctx['big'][dst]), ind)
+
     def release_storage(self, scopes, ind):
         """Free the WithStorage blocks among `scopes` (a slice of the scope stack, outermost
         first) on a jump out of them: restore the outermost one's saved arena mark."""
@@ -293,6 +300,7 @@ class Gen:
         if k == 'Assign':
             dst, rv = s[1], s[2]
             self.rvalue(dst, rv, ctx, ind)
+            self.own(dst, ctx, ind)
         elif k == 'Call':
             dst, fr, args = s[1], s[2], s[3]
             fid, cargs = self.callee(fr, gterms)
@@ -318,6 +326,7 @@ class Gen:
                     self.emit('%s(&l%d, %s);' % (fn, dst, argexprs[-1] if fn != 'rt_call_leave_main' else argexprs[0]), ind)
             else:
                 raise Unsupported('call to %s (%s): no body in the crate or the library .rtb files' % (callee, hex(fid)))
+            self.own(dst, ctx, ind)
         elif k == 'Bulk':
             # Bulk(local, op, [pointer, second, size]): 0 CopyBytes, 1 CopyNonoverlapping,
             # 2 FillBytes, 3 CompareBytes; result () for 0-2, i8 for 3
@@ -406,7 +415,11 @@ class Gen:
                 self.emit('goto blk_%d_%d;' % (ctx['id'], lab), ind)
         elif k == 'Return':
             v = self.operand_expr_setup(s[1], ltypes, gterms, ind, 6)
-            self.emit('rt_copy(ret, %s);' % v, ind)
+            if ctx['ret_big']:
+                # copy the bytes into the caller's buffer while they are still live
+                self.emit('rt_ret_big(ret, %s, %d);' % (v, ctx['ret_big']), ind)
+            else:
+                self.emit('rt_copy(ret, %s);' % v, ind)
             # a Return leaves every WithStorage body of this function: free them (after the copy)
             self.release_storage(ctx['depth'], ind)
             self.emit('return;', ind)
@@ -620,14 +633,35 @@ class Gen:
         self.emit('/* %s%s */' % (name, '<%s>' % ', '.join(CC.short(a) for a in args) if args else ''), 0)
         self.emit('static void %s(rv_t* ret%s) {' % (self.inst[key], ''.join(', const rv_t* a%d' % i for i in range(len(f['params'])))), 0)
         self.emit('rv_t %s;' % ', '.join('l%d' % i for i in range(max(nloc, 1))), 1)
+        # aggregate locals larger than an inline value own a buffer in this C frame (see rt_own)
+        raw = list(f['params']) + list(f['vars'])
+        big = {}
+        for i, t in enumerate(raw):
+            if ltypes[i][0] == 'A':
+                size = self.layout(t, gterms).size
+                if size > RT_VAL_BYTES:
+                    big[i] = size
+                    self.emit('uint64_t lbuf%d[%d];' % (i, (size + 7) // 8), 1)
+        ret_big = 0
+        try:
+            rcls = ty_info(f['result'], gterms)[0]
+        except Unsupported:
+            rcls = None  # scalar kinds ty_info does not model (floats) are never aggregates
+        if rcls == 'A':
+            rsize = self.layout(f['result'], gterms).size
+            ret_big = rsize if rsize > RT_VAL_BYTES else 0
         self.emit('memset(&%s, 0, sizeof l0);' % 'l0', 1)
         for i in range(1, nloc):
             self.emit('memset(&l%d, 0, sizeof l%d);' % (i, i), 1)
+        for i in sorted(big):
+            self.emit('rt_own_init(&l%d, lbuf%d);' % (i, i), 1)
         for i in range(len(f['params'])):
             self.emit('rt_copy(&l%d, a%d);' % (i, i), 1)
+            if i in big:
+                self.emit('rt_own(&l%d, lbuf%d, %d);' % (i, i, big[i]), 1)
         ctx = {'ltypes': ltypes, 'gterms': gterms, 'depth': [], 'labels': 0,
                'id': len(self.inst) and list(self.inst).index(key),
-               'raw': list(f['params']) + list(f['vars'])}
+               'raw': raw, 'big': big, 'ret_big': ret_big}
         self.body(f['body'], ctx, 1)
         self.emit('}', 0)
         return '\n'.join(self.lines)

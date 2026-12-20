@@ -470,6 +470,33 @@ static void rt_bulk(rv_t* d, int op, const rv_t* p, const rv_t* q, const rv_t* s
     rt_scalar(d, 0);
 }
 
+/* Values larger than RT_VAL_BYTES. The load/extract helpers leave such a value as a reference
+   to its source bytes; a local of that size owns a buffer in its C frame, and these helpers copy
+   the bytes into it at once, so the local keeps value semantics (a snapshot) however the source
+   later changes or is freed. memmove semantics: the source may overlap the buffer. */
+static void rt_memmove(uint8_t* d, const uint8_t* s, uint64_t n) {
+    volatile uint8_t* dd = d; const volatile uint8_t* ss = s; uint64_t i;
+    if (dd <= ss) { for (i = 0; i < n; i++) dd[i] = ss[i]; }
+    else { for (i = n; i > 0; i--) dd[i - 1] = ss[i - 1]; }
+}
+static void rt_own_init(rv_t* d, void* buf) {
+    memset(d, 0, sizeof *d);
+    d->indirect = 1; d->addr = (uint64_t)(uintptr_t)buf;
+}
+/* after a write to a big local: take the bytes the value refers to into the local's buffer */
+static void rt_own(rv_t* d, void* buf, uint32_t size) {
+    if (!d->indirect) rt_panic("large value not held by reference");
+    if (d->addr != (uint64_t)(uintptr_t)buf) rt_memmove((uint8_t*)buf, (const uint8_t*)(uintptr_t)d->addr, size);
+    d->addr = (uint64_t)(uintptr_t)buf;
+}
+/* return of a big value: copy its bytes into the caller's buffer (the caller's destination local
+   owns one), never hand back a reference into the callee's frame or storage */
+static void rt_ret_big(rv_t* ret, const rv_t* v, uint32_t size) {
+    if (!ret->indirect || !ret->addr || !v->indirect) rt_panic("large return value not held by reference");
+    rt_memmove((uint8_t*)(uintptr_t)ret->addr, (const uint8_t*)(uintptr_t)v->addr, size);
+    ret->var = v->var;
+}
+
 /* atomics: MSVC compiler intrinsics (inline, no CRT); each is a full barrier, which covers both
    MIR orderings (AcquireRelease, SeqCst) */
 char _InterlockedExchange8(char volatile* p, char v);

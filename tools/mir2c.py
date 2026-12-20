@@ -366,24 +366,28 @@ class Gen:
             self.emit('}', ind)
             ctx['depth'].pop()
         elif k == 'Loop':
+            # a Loop is left only by an Exit to an enclosing Block (or a Return); falling off
+            # its body, or an Exit to it, runs it again from the head label
             ctx['labels'] += 1
             lab = ctx['labels']
             ctx['depth'].append(('loop', lab))
             self.emit('for (;;) { /* loop %d */' % lab, ind)
+            self.emit('head_%d_%d: ;' % (ctx['id'], lab), ind + 1)
             self.body(s[1], ctx, ind + 1)
             self.emit('}', ind)
-            self.emit('blk_%d_%d: ;' % (ctx['id'], lab), ind)
             ctx['depth'].pop()
         elif k == 'Exit':
+            # upstream: count outward over Block/Loop scopes only (n = 0 is the innermost);
+            # an Exit to a Loop restarts it (continue), an Exit to a Block leaves it (break).
+            # Always a goto: a C `break`/`continue` would be captured by a C switch (MIR Switch)
+            # or by the wrong loop.
             n = s[1]
             depth = ctx['depth']
             if n >= len(depth):
                 raise Unsupported('exit %d beyond nesting' % n)
             kind, lab = depth[len(depth) - 1 - n]
-            if kind == 'loop' and n == 0:
-                self.emit('break;', ind)
-            elif kind == 'loop':
-                self.emit('goto blk_%d_%d;' % (ctx['id'], lab), ind)
+            if kind == 'loop':
+                self.emit('goto head_%d_%d;' % (ctx['id'], lab), ind)
             else:
                 self.emit('goto blk_%d_%d;' % (ctx['id'], lab), ind)
         elif k == 'Return':

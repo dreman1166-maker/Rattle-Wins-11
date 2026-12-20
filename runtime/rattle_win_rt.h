@@ -669,6 +669,20 @@ static void rt_sys_report(rv_t* d, const rv_t* start, const rv_t* size) {
     rt_write(RT_STD_ERROR, (const void*)(uintptr_t)rt_ptr(start), n);
     rt_scalar(d, n);
 }
+/* write(fd: u32, bytes: *const u8, size: usize) -> isize, as std::os::linux declares it. Fds 1
+   and 2 are the process's standard output and error: one WriteFile, returning the bytes written
+   (std's write_all loops on a short write), -EIO (-5) if it fails. Other fds are not open on
+   Win32 yet (no file table before the fs slice): -EBADF (-9). */
+static void rt_sys_write(rv_t* d, const rv_t* fd, const rv_t* bytes, const rv_t* size) {
+    uint64_t f = rt_get_bits(fd) & 0xffffffffULL, n = rt_get_bits(size);
+    DWORD done = 0;
+    if (f != 1 && f != 2) { rt_scalar(d, (uint64_t)-9); return; }
+    if (n > 0x7fffffffULL) n = 0x7fffffffULL;
+    if (n && !WriteFile(GetStdHandle(f == 1 ? RT_STD_OUTPUT : RT_STD_ERROR), (const void*)(uintptr_t)rt_ptr(bytes), (DWORD)n, &done, 0)) {
+        rt_scalar(d, (uint64_t)-5); return;
+    }
+    rt_scalar(d, (uint64_t)done);
+}
 /* exit_group(status: u8) */
 static void rt_sys_exit_group(rv_t* d, const rv_t* status) {
     (void)d;

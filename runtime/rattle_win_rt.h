@@ -497,6 +497,31 @@ static void rt_ret_big(rv_t* ret, const rv_t* v, uint32_t size) {
     ret->var = v->var;
 }
 
+/* Statement::Vector, lowered lane by lane. A vector is an aggregate of `size` bytes holding its
+   lanes contiguously (the array layout). */
+static void rt_lanes_begin(rv_t* d, uint32_t size) {
+    if (size > RT_VAL_BYTES) rt_panic("vector larger than an inline value");
+    memset(d, 0, sizeof *d);
+    d->addr = (uint64_t)(uintptr_t)d->b;
+    d->nfields = 1; d->foff[0] = 0; d->fsize[0] = (uint16_t)size;
+}
+/* lane i of a vector being built: the scalar's low es bytes (little endian) */
+static void rt_lane_put(rv_t* d, uint32_t i, uint32_t es, const rv_t* v) {
+    uint64_t x = rt_get_bits(v);
+    memcpy(d->b + (uint64_t)i * es, &x, es);
+}
+/* ToBitmask: bit i is lane i (a bool lane's value, else the lane's top bit); at most 64 lanes */
+static void rt_to_bitmask(rv_t* d, const rv_t* v, uint32_t n, uint32_t es, int is_bool) {
+    const uint8_t* b = rt_bytes(v);
+    uint64_t r = 0; uint32_t i;
+    for (i = 0; i < n; i++) {
+        uint64_t x = rt_load_int((uint64_t)(uintptr_t)(b + (uint64_t)i * es), es);
+        uint64_t bit = is_bool ? (x & 1) : ((x >> (es * 8 - 1)) & 1);
+        r |= bit << i;
+    }
+    rt_scalar(d, r);
+}
+
 /* atomics: MSVC compiler intrinsics (inline, no CRT); each is a full barrier, which covers both
    MIR orderings (AcquireRelease, SeqCst) */
 char _InterlockedExchange8(char volatile* p, char v);

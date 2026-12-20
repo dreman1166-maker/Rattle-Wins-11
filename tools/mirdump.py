@@ -171,6 +171,37 @@ def rvalue(p):
     if t==27: return ('Intrinsic',intrinsic(p),p.items(operand))
     raise Exception('rvalue %d at %d'%(t,p.p))
 
+MASKS=['TrueLanes','TopBits','SetBits','FirstLanes']
+def mask(p):
+    t=p.byte()
+    if t<4: return (MASKS[t],operand(p))
+    raise Exception('mask %d'%t)
+
+def vector_op(p):
+    """VectorOp (compiler/mir/src/rvalue.rt); u32 fields are compact, Option<u32> is a 0/1 byte
+    then a compact u32."""
+    t=p.byte()
+    if t==0: return ('EachLane',rvalue(p))
+    if t==1: return ('AllOnesIf',rvalue(p))
+    if t==2: return ('LaneIndices',)
+    if t==3: return ('Select',mask(p),operand(p),operand(p))
+    if t==4: return ('Fold',binary(p),operand(p),operand(p))
+    if t==5: return ('GetLane',operand(p),operand(p))
+    if t==6: return ('SetLane',operand(p),operand(p),operand(p))
+    if t==7: return ('Shuffle',operand(p),operand(p),p.items(lambda q:q.cu32()))
+    if t==8: return ('ShuffleBy',operand(p),operand(p),operand(p))
+    if t==9:
+        has=p.byte()
+        if has not in (0,1): raise Exception('option tag %d'%has)
+        block=p.cu32() if has else None
+        return ('Swizzle',block,operand(p),operand(p))
+    if t==10: return ('ToBools',mask(p))
+    if t in (11,12,13,14): return (['ToBitmask','FromArray','ToArray','Reinterpret'][t-11],operand(p))
+    if t in (15,16,17,18): return (['MaskedLoad','Gather','MaskedStore','Scatter'][t-15],mask(p),operand(p),operand(p))
+    if t==19: return ('Sha256Rounds',operand(p),operand(p))
+    if t==20: return ('Sha256Schedule',operand(p))
+    raise Exception('vector op %d'%t)
+
 def body(p):
     return p.items(statement)
 
@@ -182,7 +213,7 @@ def statement(p):
     t=p.byte()
     if t==0: return ('Assign',p.cu32(),rvalue(p))
     if t==1: return ('Store',place(p),operand(p))
-    if t==2: raise Exception('vector unsupported')
+    if t==2: return ('Vector',p.cu32(),vector_op(p))
     if t==3: return ('Bulk',p.cu32(),p.byte(),p.items(operand))
     if t==4: return ('Call',p.cu32(),fref(p),p.items(operand))
     if t==5: return ('ReadConstant',p.cu32(),garg(p),p.u64(),p.cu32())

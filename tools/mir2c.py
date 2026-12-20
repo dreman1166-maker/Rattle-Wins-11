@@ -47,7 +47,7 @@ def ty_info(ty, env):
             raise Unsupported('type %s: %s' % (ty, e))
         if v[0] == 'S':
             return ty_info(v[1], env)
-        if v[0] in ('Inst', 'Arr', 'MU'):
+        if v[0] in ('Inst', 'Arr', 'Simd', 'MU'):
             return ('A', 0, False)
         raise Unsupported('value of type %s' % CC.short(v))
     if ty == 'Unit': return ('u', 0, False)
@@ -276,6 +276,122 @@ class Gen:
             self.emit('%s.addr += %dULL;' % (nm, off), ind)
         return nm, L
 
+    def simd_of(self, ty, gterms):
+        """(lanes, lane cls, lane bits, signed, lane bytes) if ty is a Simd type, else None.
+        Lanes must be integers or bools."""
+        if not (isinstance(ty, str) and ty.startswith('Term(')):
+            return None
+        try:
+            v = gterms.ty(ty)
+        except CC.ConcreteError as e:
+            raise Unsupported('type %s: %s' % (ty, e))
+        if v[0] != 'Simd':
+            return None
+        if v[1][0] != 'S':
+            raise Unsupported('simd lane %s' % CC.short(v[1]))
+        cls, bits, signed = ty_info(v[1][1], gterms)
+        if cls not in ('1', '2', '4', '8', 'b'):
+            raise Unsupported('simd lane %s' % CC.short(v[1]))
+        return (v[2], cls, bits or 8, signed, 1 if cls == 'b' else int(cls))
+
+    def lane_operand(self, op, ctx, ind):
+        """C expression for one lane (index `ln`) of an operand: a Simd local gives its lane,
+        anything else stands for itself in every lane (upstream lane_of)."""
+        ltypes, gterms = ctx['ltypes'], ctx['gterms']
+        if op[0] == 'Copy':
+            sv = self.simd_of(ctx['raw'][op[1]], gterms)
+            if sv:
+                n, cls, bits, signed, es = sv
+                self.tmp += 1
+                nm = 'ln%d' % self.tmp
+                self.emit('rv_t %s; rt_extract_at(&%s, &l%d, ln * %dU, %d, \'%s\');' % (nm, nm, op[1], es, es, cls), ind)
+                return '&' + nm
+        return self.operand_expr_setup(op, ltypes, gterms, ind, 9)
+
+    def lane_rvalue(self, out, rv, ctx, ind):
+        """Evaluate a lane rvalue into rv_t `out`: only Operand and integer Binary, the forms the
+        reachable library bodies use (upstream allows a few more; those are refused here)."""
+        gterms = ctx['gterms']
+        if rv[0] == 'Operand':
+            self.emit('rt_copy(&%s, %s);' % (out, self.lane_operand(rv[1], ctx, ind)), ind)
+            return
+        if rv[0] == 'Binary':
+            op = rv[1]
+            name, mode = op[0], (op[1] if len(op) > 1 else 'Strict')
+            if name not in BINOPS or name in ('Min', 'Max') and mode != 'Strict':
+                raise Unsupported('vector lane binary op %s(%s)' % (name, mode))
+            cls, bits, signed = ty_info(rv[2], gterms)
+            if cls not in ('1', '2', '4', '8'):
+                raise Unsupported('vector lane binary op %s on %r' % (name, rv[2]))
+            a = self.lane_operand(rv[3], ctx, ind)
+            b = self.lane_operand(rv[4], ctx, ind)
+            self.emit('rt_binary(&%s, %s, %d, %d, %d, %s, %s);' % (out, BINOPS[name], 1 if mode == 'Wrapping' else 0, bits, 1 if signed else 0, a, b), ind)
+            return
+        raise Unsupported('vector lane rvalue %s' % rv[0])
+
+    def vector(self, dst, op, ctx, ind):
+        """Statement::Vector, as scalar per-lane C (upstream denotation/vectors.rt). Only the ops
+        reachable from ordinary programs are lowered; every other op is refused."""
+        ltypes, gterms, raw = ctx['ltypes'], ctx['gterms'], ctx['raw']
+        name = op[0]
+        if name in ('FromArray', 'ToArray'):
+            # same lanes, same bytes: an array <-> a vector of its element type
+            src = op[1]
+            Ls, Ld = self.layout(self.local_type(src, ctx), gterms), self.layout(raw[dst], gterms)
+            want_src, want_dst = ('array', 'simd') if name == 'FromArray' else ('simd', 'array')
+            if Ls.kind != want_src or Ld.kind != want_dst or Ls.size != Ld.size or Ls.count != Ld.count:
+                raise Unsupported('vector %s from %s to %s' % (name, Ls, Ld))
+            self.emit('rt_copy(&l%d, %s);' % (dst, self.operand_expr_setup(src, ltypes, gterms, ind, 9)), ind)
+            return
+        if name == 'ToBitmask':
+            # bit i = lane i (a bool lane's value, else its top bit), lanes <= 64, into a u64
+            src = op[1]
+            sv = self.simd_of(self.local_type(src, ctx), gterms)
+            if not sv or sv[0] > 64 or ltypes[dst][0] != '8':
+                raise Unsupported('vector ToBitmask of %r into %r' % (src, ltypes[dst]))
+            n, cls, bits, signed, es = sv
+            s = self.operand_expr_setup(src, ltypes, gterms, ind, 9)
+            self.emit('rt_to_bitmask(&l%d, %s, %d, %d, %d);' % (dst, s, n, es, 1 if cls == 'b' else 0), ind)
+            return
+        if name not in ('EachLane', 'AllOnesIf', 'Select'):
+            raise Unsupported('vector op %s' % name)
+        sv = self.simd_of(raw[dst], gterms)
+        if not sv:
+            raise Unsupported('vector %s into a non-simd local' % name)
+        n, cls, bits, signed, es = sv
+        if name == 'AllOnesIf' and cls == 'b':
+            raise Unsupported('vector AllOnesIf into bool lanes')
+        self.tmp += 1
+        acc = 'vacc%d' % self.tmp
+        self.emit('{ rv_t %s; rt_lanes_begin(&%s, %d);' % (acc, acc, n * es), ind)
+        self.emit('for (uint32_t ln = 0; ln < %dU; ln++) {' % n, ind + 1)
+        i2 = ind + 2
+        self.tmp += 1
+        res = 'lres%d' % self.tmp
+        self.emit('rv_t %s;' % res, i2)
+        if name == 'EachLane':
+            self.lane_rvalue(res, op[1], ctx, i2)
+        elif name == 'AllOnesIf':
+            # the lane test is a bool; the lane becomes all ones of the lane type, or 0
+            self.lane_rvalue(res, op[1], ctx, i2)
+            self.emit('rt_scalar(&%s, (rt_get_bits(&%s) & 1) ? rt_mask(%d) : 0);' % (res, res, bits), i2)
+        else:
+            m, a, b = op[1], op[2], op[3]
+            if m[0] not in ('TopBits', 'TrueLanes'):
+                raise Unsupported('vector Select mask %s' % m[0])
+            mv = self.lane_operand(m[1], ctx, i2)
+            mbits = 1
+            if m[0] == 'TopBits':
+                msv = self.simd_of(self.local_type(m[1], ctx), gterms)
+                mbits = msv[2] if msv else (ty_info(self.local_type(m[1], ctx), gterms)[1] or 64)
+            av = self.lane_operand(a, ctx, i2)
+            bv = self.lane_operand(b, ctx, i2)
+            test = ('(rt_get_bits(%s) >> %d) & 1' % (mv, mbits - 1)) if m[0] == 'TopBits' else ('rt_get_bits(%s) & 1' % mv)
+            self.emit('rt_copy(&%s, (%s) ? %s : %s);' % (res, test, av, bv), i2)
+        self.emit('rt_lane_put(&%s, ln, %d, &%s);' % (acc, es, res), i2)
+        self.emit('}', ind + 1)
+        self.emit('rt_copy(&l%d, &%s); }' % (dst, acc), ind + 1)
+
     def own(self, dst, ctx, ind):
         """After a statement writes local dst: a local larger than an inline value takes the
         bytes it now refers to into its own buffer (value semantics; see rt_own)."""
@@ -327,6 +443,9 @@ class Gen:
             else:
                 raise Unsupported('call to %s (%s): no body in the crate or the library .rtb files' % (callee, hex(fid)))
             self.own(dst, ctx, ind)
+        elif k == 'Vector':
+            self.vector(s[1], s[2], ctx, ind)
+            self.own(s[1], ctx, ind)
         elif k == 'Bulk':
             # Bulk(local, op, [pointer, second, size]): 0 CopyBytes, 1 CopyNonoverlapping,
             # 2 FillBytes, 3 CompareBytes; result () for 0-2, i8 for 3

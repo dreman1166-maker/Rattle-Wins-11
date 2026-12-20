@@ -87,6 +87,14 @@ class Layouts:
         if k == 'Arr':
             e = self.c(v[1])
             return Layout(e.size * v[2], e.align, elem=e, count=v[2], kind='array')
+        if k == 'Simd':
+            # n lanes, laid out as the array of them; aligned to the whole vector, whose size
+            # must be a power of two (upstream layout.md)
+            e = self.c(v[1])
+            size = e.size * v[2]
+            if size == 0 or size & (size - 1):
+                raise LayoutError('simd of %d bytes is not a power of two' % size)
+            return Layout(size, size, elem=e, count=v[2], kind='simd')
         if k == 'MU':
             return self.c(v[1])
         if k == 'Wit':

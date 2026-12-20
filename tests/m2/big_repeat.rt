@@ -1,0 +1,14 @@
+// M2 targeted regression: Intrinsic::Repeat ([x; n]) into an array larger than an inline value
+// (128 bytes), which std's stdout setup reaches. A 320-byte and a 168-byte array of run-time
+// elements; reads at both ends and in the middle.
+#![dialect(Rust)]
+
+fn v(x: u64) -> u64 { x }
+
+fn main() {
+    let mut a = [v(5); 40];
+    a[39] = a[0] + 1;                                  // 6
+    let b = [v(9); 21];
+    let sum = a[0] + a[20] + a[39] + b[0] + b[20];     // 5 + 5 + 6 + 9 + 9 = 34
+    std::process::exit(sum as i32);
+}

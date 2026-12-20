@@ -102,6 +102,7 @@ class Gen:
         self.thread_locals = {}  # item id -> (name, size, align): one zeroed global each (M2)
         self.tables = {}         # concrete witness -> table id (Rvalue::TablePointer, closed world)
         self.dyn_sites = []      # calls whose generic arguments come from a run-time table
+        self.dyn_sizes = []      # SizeFrom/AlignFrom of a run-time table's witness or part
         for i, name, data in decls:
             self.names[i] = name
             d = M.declaration(data)[0]
@@ -287,6 +288,22 @@ class Gen:
             fid, margs = self.prog.method(self.resolve(fr[1], env, wit), fr[2], fr[3])
             return fid, margs + tuple(self.resolve(g, env, wit) for g in fr[4])
         raise CC.ConcreteError('call through %s' % fr[0])
+
+    def dyn_size_cases(self, site):
+        """[(table id, bytes)] for a SizeFrom/AlignFrom of a run-time table's witness or part:
+        the type's layout for every table that has that part (the program's tables are final)."""
+        cases = []
+        for wit, tid in sorted(self.tables.items(), key=lambda kv: kv[1]):
+            try:
+                c = self.resolve(site['g'], site['env'], wit)
+            except CC.ConcreteError:
+                continue
+            try:
+                L = self.lay.c(c)
+            except (LAY.LayoutError, CC.ConcreteError) as e:
+                raise Unsupported('size of %r through table %d: %s' % (c, tid, e))
+            cases.append((tid, L.align if site['align'] else L.size))
+        return cases
 
     def dyn_cases(self, site):
         """[(table id, C instance name)] for every table that can serve a dynamic call site."""
@@ -765,6 +782,13 @@ class Gen:
         elif k in ('SizeOf', 'AlignOf'):
             L = self.layout(rv[1], gterms)
             self.emit('rt_scalar(&l%d, %dULL);' % (dst, L.size if k == 'SizeOf' else L.align), ind)
+        elif k in ('SizeFrom', 'AlignFrom') and rv[1][0] in ('FromTable', 'TablePart'):
+            # the size or alignment of a type a run-time table names (a trait object's concrete
+            # type): dsz_N(table id), a switch over every table (see generate)
+            top = self.operand_expr_setup(rv[1][1], ltypes, gterms, ind, 2)
+            n = len(self.dyn_sizes)
+            self.dyn_sizes.append({'g': rv[1], 'env': gterms, 'align': k == 'AlignFrom', 'key': self.current})
+            self.emit('rt_scalar(&l%d, dsz_%d(rt_table_id(%s)));' % (dst, n, top), ind)
         elif k in ('SizeFrom', 'AlignFrom'):
             try:
                 L = self.lay.c(self.known(rv[1], gterms))
@@ -1070,6 +1094,10 @@ class Gen:
             body = ' '.join('case %d: %s(ret%s); return;' % (tid, cname, ax) for tid, cname in cs)
             out.append('static void dyn_%d(uint64_t table, rv_t* ret%s) { switch (table) { %s default: rt_panic("no method for this table"); } } /* in %s */'
                        % (n, ps, body, self.funcs[site['key'][0]][0] if site['key'] else '?'))
+        for n, site in enumerate(self.dyn_sizes):
+            body = ' '.join('case %d: return %dULL;' % (tid, v) for tid, v in self.dyn_size_cases(site))
+            out.append('static uint64_t dsz_%d(uint64_t table) { switch (table) { %s default: rt_panic("no %s for this table"); } return 0; } /* in %s */'
+                       % (n, body, 'alignment' if site['align'] else 'size', self.funcs[site['key'][0]][0] if site['key'] else '?'))
         out.append('')
         out.extend(bodies)
         out.append('void rattle_user_main(void) { rv_t r; memset(&r, 0, sizeof r); %s(&r); rt_finish(&r); }' % main_name)

@@ -1,0 +1,23 @@
+// M2 targeted regression: Rvalue::Construct of aggregates larger than an inline value (128 bytes),
+// as std's 1088-byte stdout state is built. A 176-byte struct is built from run-time fields (two
+// 80-byte arrays, each still inline), then rebuilt from fields of the value being replaced.
+#![dialect(Rust)]
+
+struct Big {
+    head: u64,
+    lo: [u64; 10],
+    hi: [u64; 10],
+    tail: u8,
+}
+
+fn v(x: u64) -> u64 { x }
+
+fn main() {
+    let a = v(3);
+    let lo = [a, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7, a + 8, a + 9];
+    let hi = [a + 10, a + 11, a + 12, a + 13, a + 14, a + 15, a + 16, a + 17, a + 18, a + 19];
+    let mut b = Big { head: hi[9], lo: lo, hi: hi, tail: v(7) as u8 };   // head 22
+    b = Big { head: b.head + b.lo[0], lo: b.hi, hi: b.lo, tail: b.tail * 2 }; // head 25, lo/hi swapped, tail 14
+    let sum = b.head + b.lo[0] + b.hi[9] + b.tail as u64 + lo[5];       // 25 + 13 + 12 + 14 + 8 = 72
+    std::process::exit(sum as i32);
+}

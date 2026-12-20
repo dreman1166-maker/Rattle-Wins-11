@@ -360,6 +360,88 @@ static void rt_overflowing(rv_t* d, int op, uint32_t bits, int is_signed, const 
         rt_construct(d, 0, fs, cls, 2, 0);
     }
 }
+/* ---- M2: statically laid-out aggregates (offsets computed by tools/layout.py) ---- */
+static void rt_tag_write(uint8_t* p, uint32_t size, uint64_t v) { memcpy(p, &v, size); }
+static uint64_t rt_tag_read(const uint8_t* p, uint32_t size) { uint64_t v = 0; memcpy(&v, p, size); return v; }
+
+/* value bytes of an aggregate: inline, or in memory when larger than RT_VAL_BYTES */
+static uint8_t* rt_val_bytes(rv_t* v) { return v->indirect ? (uint8_t*)(uintptr_t)v->addr : v->b; }
+
+static void rt_construct_at(rv_t* d, uint32_t variant, uint32_t size, uint32_t tagoff, uint32_t tagsize,
+                            rv_t* const* f, const uint32_t* offs, const uint32_t* sizes, const char* cls, int n) {
+    int i;
+    if (size > RT_VAL_BYTES) { rt_puts("rattle-win: aggregate larger than an inline value\n"); ExitProcess(101); }
+    memset(d, 0, sizeof *d);
+    d->var = (uint16_t)variant;
+    d->nfields = (uint8_t)(n < RT_MAX_FIELDS ? n : RT_MAX_FIELDS);
+    if (tagsize) rt_tag_write(d->b + tagoff, tagsize, variant);
+    for (i = 0; i < n; i++) {
+        if (i < RT_MAX_FIELDS) { d->foff[i] = (uint16_t)offs[i]; d->fsize[i] = (uint16_t)sizes[i]; }
+        if (cls[i] == 'A') memcpy(d->b + offs[i], rt_bytes(f[i]), sizes[i]);
+        else if (cls[i] == 'p') rt_store_int((uint64_t)(uintptr_t)(d->b + offs[i]), f[i]->addr ? f[i]->addr : rt_get_bits(f[i]), sizes[i]);
+        else memcpy(d->b + offs[i], f[i]->b, sizes[i]);
+    }
+    d->addr = (uint64_t)(uintptr_t)d->b;
+}
+
+/* a field of an aggregate value, copied out (never aliasing the source local) */
+static void rt_extract_at(rv_t* d, const rv_t* src, uint32_t off, uint32_t size, char cls) {
+    const uint8_t* base = rt_bytes(src) + off;
+    memset(d, 0, sizeof *d);
+    if (cls == 'A') {
+        if (size > RT_VAL_BYTES) { d->indirect = 1; d->addr = (uint64_t)(uintptr_t)base; return; }
+        memcpy(d->b, base, size);
+        d->addr = (uint64_t)(uintptr_t)d->b;
+        /* one field spanning the value, so the M1 shims that walk fields still see its extent */
+        d->nfields = 1; d->foff[0] = 0; d->fsize[0] = (uint16_t)size;
+    } else if (cls == 'p') {
+        d->addr = rt_load_int((uint64_t)(uintptr_t)base, size);
+        rt_set_bits(d, d->addr);
+    } else {
+        memcpy(d->b, base, size > 8 ? 8 : size);
+    }
+}
+
+static void rt_tag_of(rv_t* d, const rv_t* src, uint32_t tagoff, uint32_t tagsize) {
+    rt_scalar(d, tagsize ? rt_tag_read(rt_bytes(src) + tagoff, tagsize) : src->var);
+}
+static void rt_tag_at(rv_t* d, const rv_t* place, uint32_t tagoff, uint32_t tagsize) {
+    rt_scalar(d, tagsize ? rt_tag_read((const uint8_t*)(uintptr_t)place->addr + tagoff, tagsize) : 0);
+}
+
+/* place = pointer + constant offset (+ index * element size for Element projections) */
+static void rt_place_at(rv_t* d, const rv_t* ptr, uint64_t off) {
+    uint64_t a = ptr->addr ? ptr->addr : rt_get_bits(ptr);
+    memset(d, 0, sizeof *d);
+    d->addr = a + off;
+    d->indirect = 1;
+}
+static void rt_place_index(rv_t* d, const rv_t* idx, uint64_t elem_size) { d->addr += rt_get_bits(idx) * elem_size; }
+
+static void rt_load_sized(rv_t* d, const rv_t* place, uint32_t size) {
+    memset(d, 0, sizeof *d);
+    if (size > RT_VAL_BYTES) { d->indirect = 1; d->addr = place->addr; return; }
+    memcpy(d->b, (const void*)(uintptr_t)place->addr, size);
+    d->addr = (uint64_t)(uintptr_t)d->b;
+    d->nfields = 1; d->foff[0] = 0; d->fsize[0] = (uint16_t)size;
+}
+static void rt_store_sized(const rv_t* place, const rv_t* v, uint32_t size) {
+    memcpy((void*)(uintptr_t)place->addr, rt_bytes(v), size);
+}
+
+static void rt_repeat(rv_t* d, const rv_t* v, uint32_t esize, uint64_t count, char cls) {
+    uint64_t i;
+    uint8_t one[8];
+    const uint8_t* src = v->b;
+    if (esize * count > RT_VAL_BYTES) { rt_puts("rattle-win: repeated array larger than an inline value\n"); ExitProcess(101); }
+    if (cls == 'A') src = rt_bytes(v);
+    else if (cls == 'p') { uint64_t a = v->addr ? v->addr : rt_get_bits(v); memcpy(one, &a, 8); src = one; }
+    memset(d, 0, sizeof *d);
+    for (i = 0; i < count; i++) memcpy(d->b + i * esize, src, esize);
+    d->addr = (uint64_t)(uintptr_t)d->b;
+    d->nfields = 1; d->foff[0] = 0; d->fsize[0] = (uint16_t)(esize * count);
+}
+
 static void rt_finish(const rv_t* v) { rt_main_result = rt_get_bits(v) & 0xff; }
 
 void rattle_user_main(void);

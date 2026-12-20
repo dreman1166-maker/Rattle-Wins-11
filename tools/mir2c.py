@@ -14,6 +14,11 @@ import bodiesdump as B
 class Unsupported(Exception):
     pass
 
+import layout as LAY
+
+LIB_BODIES = {}  # function id -> (crate, name, encoded MIR body); filled by load_names
+LIB_DECLS = []   # (id, name, encoded declaration) of every library crate; filled by load_names
+
 def load_names(libdir):
     names = {}
     for lib in ['core', 'access', 'alloc', 'os', 'heap', 'global', 'std']:
@@ -23,8 +28,12 @@ def load_names(libdir):
         h, fns, ds, roots, foreign, linked, pos, n = B.parse_bodies(p)
         for i, name, hdr, src in fns + linked:
             names[i] = name
+            # src[0] is the function's full MIR; hdr is only its signature
+            if src and i not in LIB_BODIES:
+                LIB_BODIES[i] = (lib, name, src[0])
         for i, name, data in ds:
             names[i] = name
+        LIB_DECLS.extend(ds)
     return names
 
 def ty_info(ty, gterms):
@@ -85,9 +94,25 @@ class Gen:
             d = M.declaration(data)[0]
             if d[0] == 'Static':
                 self.statics[d[1]] = (name, d)
+        self.lib_statics = None
+        self.pulled_by = {}   # library function id -> the function whose body called it
+        self.current = None   # function being lowered
+        self.lay = LAY.Layouts(LAY.collect_types(list(decls) + LIB_DECLS, M.declaration))
         self.crate = None
         self.lines = []
         self.tmp = 0
+
+    def layout(self, ty, gterms):
+        try:
+            return self.lay.of(ty, gterms)
+        except LAY.LayoutError as e:
+            raise Unsupported('layout: %s' % e)
+
+    def local_type(self, op, ctx):
+        """The MIR type of an operand (a local's declared type, or a constant's type)."""
+        if op[0] == 'Copy':
+            return ctx['raw'][op[1]]
+        return op[1]
 
     def static_bytes(self, d):
         init = d[4]
@@ -110,6 +135,32 @@ class Gen:
         if init[0] == 'Scalar':
             return struct.pack('<Q', init[2] & ((1 << 64) - 1))
         raise Unsupported('static init %r' % (init[0],))
+
+    def pull_static(self, sid):
+        """Find a library static (by its static id) in the .rtb declarations (M2)."""
+        if self.lib_statics is None:
+            self.lib_statics = {}
+            for i, name, data in LIB_DECLS:
+                try:
+                    d = M.declaration(data)[0]
+                except Exception:
+                    continue
+                if d[0] == 'Static':
+                    self.lib_statics[d[1]] = (name, d)
+        if sid in self.lib_statics:
+            self.statics[sid] = self.lib_statics[sid]
+
+    def pull_library(self, fid, gargs):
+        """Lower a library function from its .rtb body instead of refusing it (M2)."""
+        if fid not in LIB_BODIES:
+            return  # falls through to the 'outside the boundary' refusal
+        if gargs:
+            raise Unsupported('generic call to %s with %d generic args (instantiation is the next M2 slice)'
+                              % (self.names.get(fid, hex(fid)), len(gargs)))
+        lib, name, data = LIB_BODIES[fid]
+        self.funcs[fid] = (name, M.function(data))
+        self.pulled_by[fid] = self.current
+        self.pending.append(fid)
 
     def emit(self, s, ind):
         self.lines.append('    ' * ind + s)
@@ -140,19 +191,38 @@ class Gen:
         return ty_info(op[1], gterms)[0]
 
     def place(self, pl, ltypes, gterms, ind):
+        """Lower a place (pointer + typed projections) to an address. Returns (C name, Layout
+        of the projected place). Offsets are static, from tools/layout.py; an Element
+        projection adds index * element size at run time."""
         ptr, ty, projs = pl[1], pl[2], pl[3]
         base = self.operand_expr_setup(ptr, ltypes, gterms, ind, 7)
-        fields = []
-        for pr in projs:
-            if pr[0] == 'Field':
-                fields.append(pr[2])
-            else:
-                raise Unsupported('projection %r' % (pr[0],))
+        L = self.layout(ty, gterms)
         self.tmp += 1
         nm = 'pl%d' % self.tmp
-        arr = ', '.join(str(f) for f in fields) or '0'
-        self.emit('rv_t %s; { static const uint32_t ff[] = {%s}; rt_place(&%s, %s, 0, ff, %d); }' % (nm, arr, nm, base, len(fields)), ind)
-        return nm
+        self.emit('rv_t %s; rt_place_at(&%s, %s, 0);' % (nm, nm, base), ind)
+        off = 0
+        for pr in projs:
+            if pr[0] == 'Field':
+                var, idx = pr[1], pr[2]
+                if var >= len(L.variants) or idx >= len(L.variants[var]):
+                    raise Unsupported('field %d.%d of %r' % (var, idx, L))
+                foff, F, fty = L.variants[var][idx]
+                off += foff
+                L = F
+            elif pr[0] == 'Element':
+                if L.elem is None:
+                    raise Unsupported('element projection on non-array %r' % (L,))
+                if off:
+                    self.emit('%s.addr += %dULL;' % (nm, off), ind)
+                    off = 0
+                ix = self.operand_expr_setup(pr[1], ltypes, gterms, ind, 7)
+                self.emit('rt_place_index(&%s, %s, %dULL);' % (nm, ix, L.elem.size), ind)
+                L = L.elem
+            else:
+                raise Unsupported('projection %r' % (pr[0],))
+        if off:
+            self.emit('%s.addr += %dULL;' % (nm, off), ind)
+        return nm, L
 
     def body(self, stmts, ctx, ind):
         for s in stmts:
@@ -170,6 +240,8 @@ class Gen:
                 raise Unsupported('call through %s' % fr[0])
             callee = self.names.get(fr[1])
             argexprs = [self.operand_expr_setup(a, ltypes, gterms, ind, 3) for a in args]
+            if callee not in SHIMS and fr[1] not in self.funcs:
+                self.pull_library(fr[1], fr[2])
             if fr[1] in self.funcs:
                 self.emit('fn_%x(&l%d%s);' % (fr[1], dst, ''.join(', ' + a for a in argexprs)), ind)
             elif callee in SHIMS:
@@ -189,9 +261,13 @@ class Gen:
                 raise Unsupported('call to %s (%s) is outside the M1 boundary shims' % (callee, hex(fr[1])))
         elif k == 'Store':
             pl, val = s[1], s[2]
-            nm = self.place(pl, ltypes, gterms, ind)
+            nm, L = self.place(pl, ltypes, gterms, ind)
             v = self.operand_expr_setup(val, ltypes, gterms, ind, 4)
-            self.emit('rt_store(&%s, %s, \'%s\');' % (nm, v, self.operand_cls(val, ltypes, gterms)), ind)
+            cls = self.operand_cls(val, ltypes, gterms)
+            if cls == 'A':
+                self.emit('rt_store_sized(&%s, %s, %d);' % (nm, v, L.size), ind)
+            else:
+                self.emit('rt_store(&%s, %s, \'%s\');' % (nm, v, cls), ind)
         elif k == 'Cond':
             c = self.operand_expr_setup(s[1], ltypes, gterms, ind, 5)
             self.emit('if (rt_get_bits(%s) & 1) {' % c, ind)
@@ -248,10 +324,9 @@ class Gen:
             self.emit('rt_copy(ret, %s); return;' % v, ind)
         elif k == 'WithStorage':
             local, ty, inner = s[1], s[2], s[3]
-            cls = ty_info(ty, gterms)
-            size = 128 if cls[0] == 'A' else max(rt_size(cls), 1)
+            L = self.layout(ty, gterms)
             self.emit('{ uint64_t save_%d;' % local, ind)
-            self.emit('rt_with_storage_begin(&l%d, %d, 16, &save_%d);' % (local, size, local), ind + 1)
+            self.emit('rt_with_storage_begin(&l%d, %d, %d, &save_%d);' % (local, max(L.size, 1), max(L.align, 1), local), ind + 1)
             self.body(inner, ctx, ind + 1)
             self.emit('rt_with_storage_end(save_%d);' % local, ind + 1)
             self.emit('}', ind)
@@ -298,6 +373,8 @@ class Gen:
         elif k == 'StaticPointer':
             sid = rv[1]
             if sid not in self.statics:
+                self.pull_static(sid)
+            if sid not in self.statics:
                 # could be the static's declaration id rather than its inner id
                 raise Unsupported('static %s not found' % hex(sid))
             self.emit('rt_static_ptr(&l%d, &st_%x, sizeof st_%x);' % (dst, sid, sid), ind)
@@ -310,26 +387,46 @@ class Gen:
             fields = rv[3]
             exprs = [self.operand_expr_setup(f, ltypes, gterms, ind, 2) for f in fields]
             clss = ''.join(self.operand_cls(f, ltypes, gterms) for f in fields)
-            is_array = 0
-            t = rv[1]
-            if isinstance(t, str) and t.startswith('Term('):
-                tt = gterms[int(t[5:-1])]
-                if tt[0] in ('FixedArray', 'Array'):
-                    is_array = 1
+            L = self.layout(rv[1], gterms)
+            var = rv[2]
             n = len(fields)
+            if L.elem is not None:  # array: elements at i * element size
+                offs = [i * L.elem.size for i in range(n)]
+                sizes = [L.elem.size] * n
+            else:
+                if var >= len(L.variants) or len(L.variants[var]) != n:
+                    raise Unsupported('construct variant %d with %d fields of %r' % (var, n, L))
+                offs = [o for o, F, _ in L.variants[var]]
+                sizes = [F.size for o, F, _ in L.variants[var]]
+            tagoff, tagsize = L.tag if L.tag else (0, 0)
             arr = ', '.join(exprs) if exprs else '0'
-            self.emit('{ rv_t* fs[] = {%s}; rt_construct(&l%d, %d, fs, "%s", %d, %d); }' % (arr, dst, rv[2], clss, n, is_array), ind)
+            self.emit('{ rv_t* fs[] = {%s}; static const uint32_t of[] = {%s}, sz[] = {%s}; '
+                      'rt_construct_at(&l%d, %d, %d, %d, %d, fs, of, sz, "%s", %d); }'
+                      % (arr, ', '.join(map(str, offs)) or '0', ', '.join(map(str, sizes)) or '0',
+                         dst, var, L.size, tagoff, tagsize, clss, n), ind)
         elif k == 'Extract':
             src = self.operand_expr_setup(rv[1], ltypes, gterms, ind, 2)
-            self.emit('rt_extract(&l%d, %s, %d, %d, \'%s\');' % (dst, src, rv[2], rv[3], ltypes[dst][0]), ind)
+            L = self.layout(self.local_type(rv[1], ctx), gterms)
+            var, idx = rv[2], rv[3]
+            if L.elem is not None:
+                off, size = idx * L.elem.size, L.elem.size
+            else:
+                if var >= len(L.variants) or idx >= len(L.variants[var]):
+                    raise Unsupported('extract %d.%d of %r' % (var, idx, L))
+                off, F, _ = L.variants[var][idx]
+                size = F.size
+            self.emit('rt_extract_at(&l%d, %s, %d, %d, \'%s\');' % (dst, src, off, size, ltypes[dst][0]), ind)
         elif k == 'VariantOf':
             src = self.operand_expr_setup(rv[1], ltypes, gterms, ind, 2)
-            self.emit('rt_variant_of(&l%d, %s);' % (dst, src), ind)
+            L = self.layout(self.local_type(rv[1], ctx), gterms)
+            tagoff, tagsize = L.tag if L.tag else (0, 0)
+            self.emit('rt_tag_of(&l%d, %s, %d, %d);' % (dst, src, tagoff, tagsize), ind)
         elif k == 'VariantAt':
-            nm = self.place(rv[1], ltypes, gterms, ind)
-            self.emit('rt_variant_at(&l%d, &%s);' % (dst, nm), ind)
+            nm, L = self.place(rv[1], ltypes, gterms, ind)
+            tagoff, tagsize = L.tag if L.tag else (0, 0)
+            self.emit('rt_tag_at(&l%d, &%s, %d, %d);' % (dst, nm, tagoff, tagsize), ind)
         elif k == 'AddressOf':
-            nm = self.place(rv[1], ltypes, gterms, ind)
+            nm, L = self.place(rv[1], ltypes, gterms, ind)
             self.emit('rt_addr_of(&l%d, &%s);' % (dst, nm), ind)
         elif k == 'Intrinsic':
             intr, args = rv[1], rv[2]
@@ -339,16 +436,28 @@ class Gen:
                 b = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
                 opn = {'OverflowingAdd': 'OP_ADD', 'OverflowingSub': 'OP_SUB', 'OverflowingMul': 'OP_MUL'}[intr[1]]
                 self.emit('rt_overflowing(&l%d, %s, %d, %d, %s, %s);' % (dst, opn, bits or 64, 1 if signed else 0, a, b), ind)
+            elif intr[0] == 'Repeat':
+                # an array of the given type with every element equal to the operand
+                L = self.layout(intr[1], gterms)
+                if L.elem is None:
+                    raise Unsupported('Repeat into non-array %r' % (L,))
+                v = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                cls = self.operand_cls(args[0], ltypes, gterms)
+                self.emit('rt_repeat(&l%d, %s, %d, %d, \'%s\');' % (dst, v, L.elem.size, L.count, cls), ind)
             else:
                 raise Unsupported('intrinsic %r' % (intr,))
         elif k == 'Load':
-            nm = self.place(rv[1], ltypes, gterms, ind)
-            self.emit('rt_load(&l%d, &%s, \'%s\');' % (dst, nm, ltypes[dst][0]), ind)
+            nm, L = self.place(rv[1], ltypes, gterms, ind)
+            if ltypes[dst][0] == 'A':
+                self.emit('rt_load_sized(&l%d, &%s, %d);' % (dst, nm, L.size), ind)
+            else:
+                self.emit('rt_load(&l%d, &%s, \'%s\');' % (dst, nm, ltypes[dst][0]), ind)
         else:
             raise Unsupported('rvalue %s' % k)
 
     def function(self, fid):
         name, f = self.funcs[fid]
+        self.current = fid
         if f['entry'] != 'Start':
             raise Unsupported('coroutine entry in %s' % name)
         gterms = f['generics'][1]
@@ -363,35 +472,49 @@ class Gen:
             self.emit('memset(&l%d, 0, sizeof l%d);' % (i, i), 1)
         for i in range(len(f['params'])):
             self.emit('rt_copy(&l%d, a%d);' % (i, i), 1)
-        ctx = {'ltypes': ltypes, 'gterms': gterms, 'depth': [], 'id': fid}
+        ctx = {'ltypes': ltypes, 'gterms': gterms, 'depth': [], 'id': fid,
+               'raw': list(f['params']) + list(f['vars'])}
         self.body(f['body'], ctx, 1)
         self.emit('}', 0)
         return '\n'.join(self.lines)
 
     def generate(self):
-        out = ['/* generated by mir2c.py from %s - unverified M1 prototype */' % self.header,
+        out = ['/* generated by mir2c.py from %s - M2 whole-program lowering (unverified) */' % self.header,
                '#include "rattle_win_rt.h"', '']
+        main_id = None
+        bodies = []
+        # crate functions first; each may pull reachable library functions onto the worklist
+        self.pending = [fid for fid in self.funcs if not self.funcs[fid][0].startswith('global::')]
+        done = set()
+        while self.pending:
+            fid = self.pending.pop(0)
+            if fid in done:
+                continue
+            done.add(fid)
+            name = self.funcs[fid][0]
+            try:
+                bodies.append(self.function(fid))
+            except Unsupported as e:
+                chain, cur = [], fid
+                while cur in self.pulled_by and len(chain) < 12:
+                    cur = self.pulled_by[cur]
+                    chain.append(self.funcs[cur][0])
+                raise Unsupported('%s\n    in %s\n    pulled in by: %s' % (e, name, ' <- '.join(chain) or '(crate)'))
+            bodies.append('')
+            if name.endswith('::main') and fid not in LIB_BODIES:
+                main_id = fid
+        # statics last: lowering the bodies above may have pulled library statics in
         for sid, (name, d) in self.statics.items():
             data = self.static_bytes(d)
             if not data:
                 data = bytes(8)
             out.append('static const uint8_t st_%x[%d] = {%s}; /* %s */' % (sid, len(data), ', '.join(str(b) for b in data), name))
         out.append('')
-        ids = list(self.funcs.keys())
-        for fid in ids:
-            name = self.funcs[fid][0]
+        for fid in done:
             nparams = len(self.funcs[fid][1]['params'])
-            out.append('static void fn_%x(rv_t* ret%s);' % (fid, ''.join(', const rv_t* a%d' % i for i in range(nparams))))
+            out.append('static void fn_%x(rv_t* ret%s); /* %s */' % (fid, ''.join(', const rv_t* a%d' % i for i in range(nparams)), self.funcs[fid][0]))
         out.append('')
-        main_id = None
-        for fid in ids:
-            name = self.funcs[fid][0]
-            if name.startswith('global::'):
-                continue
-            out.append(self.function(fid))
-            out.append('')
-            if name.endswith('::main'):
-                main_id = fid
+        out.extend(bodies)
         if main_id is None:
             raise Unsupported('no main')
         out.append('void rattle_user_main(void) { rv_t r; memset(&r, 0, sizeof r); fn_%x(&r); rt_finish(&r); }' % main_id)

@@ -1,0 +1,37 @@
+// M2: the backend's static layouts must agree with MIR's own size_of/align_of.
+// Exit code packs the sizes so any mismatch is visible: see layout_sizes.expect.json.
+#![dialect(Rust)]
+
+use std::mem::{align_of, size_of};
+
+struct Point {
+    x: u32,
+    y: u64,
+    tag: u8,
+}
+
+enum Shape {
+    Dot,
+    Line(u64),
+    Rect { w: u32, h: u32 },
+}
+
+struct Small {
+    a: u8,
+    b: u16,
+}
+
+fn main() {
+    let s = [size_of::<Point>(), align_of::<Point>(),
+             size_of::<Shape>(), align_of::<Shape>(),
+             size_of::<Small>(), size_of::<[Shape; 3]>(),
+             size_of::<Option<u32>>(), size_of::<(u8, u64)>()];
+    let mut code: usize = 0;
+    let mut i = 0;
+    while i < 8 {
+        code = code * 3 + (s[i] % 3);
+        i = i + 1;
+    }
+    println!("{} {} {} {} {} {} {} {}", s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+    std::process::exit((code % 256) as i32);
+}

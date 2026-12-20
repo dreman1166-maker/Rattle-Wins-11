@@ -256,7 +256,7 @@ static int64_t rt_sext(uint64_t v, uint32_t bits) {
 }
 static void rt_panic(const char* what) { rt_puts("rattle-win: panic: "); rt_puts(what); rt_puts("\n"); ExitProcess(134); }
 
-enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE };
+enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_MIN, OP_MAX };
 
 static void rt_binary(rv_t* d, int op, int mode_wrap, uint32_t bits, int is_signed, const rv_t* a, const rv_t* b) {
     uint64_t x = rt_get_bits(a) & rt_mask(bits), y = rt_get_bits(b) & rt_mask(bits), r = 0;
@@ -278,6 +278,9 @@ static void rt_binary(rv_t* d, int op, int mode_wrap, uint32_t bits, int is_sign
     case OP_LE: r = is_signed ? rt_sext(x,bits) <= rt_sext(y,bits) : x <= y; break;
     case OP_GT: r = is_signed ? rt_sext(x,bits) > rt_sext(y,bits) : x > y; break;
     case OP_GE: r = is_signed ? rt_sext(x,bits) >= rt_sext(y,bits) : x >= y; break;
+    /* integer Min/Max (Strict only; mir2c refuses other modes): signed or unsigned per type */
+    case OP_MIN: r = (is_signed ? rt_sext(y,bits) < rt_sext(x,bits) : y < x) ? y : x; break;
+    case OP_MAX: r = (is_signed ? rt_sext(x,bits) < rt_sext(y,bits) : x < y) ? y : x; break;
     }
     rt_scalar(d, r);
 }

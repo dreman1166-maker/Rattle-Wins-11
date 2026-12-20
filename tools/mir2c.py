@@ -63,7 +63,8 @@ def ty_info(ty, env):
 
 BINOPS = {'Add': 'OP_ADD', 'Sub': 'OP_SUB', 'Mul': 'OP_MUL', 'Div': 'OP_DIV', 'Rem': 'OP_REM',
           'BitAnd': 'OP_AND', 'BitOr': 'OP_OR', 'BitXor': 'OP_XOR', 'Shl': 'OP_SHL', 'Shr': 'OP_SHR',
-          'Eq': 'OP_EQ', 'Ne': 'OP_NE', 'Lt': 'OP_LT', 'Le': 'OP_LE', 'Gt': 'OP_GT', 'Ge': 'OP_GE'}
+          'Eq': 'OP_EQ', 'Ne': 'OP_NE', 'Lt': 'OP_LT', 'Le': 'OP_LE', 'Gt': 'OP_GT', 'Ge': 'OP_GE',
+          'Min': 'OP_MIN', 'Max': 'OP_MAX'}
 
 SHIMS = {
     'std::rt::enter_main': ('rt_call_enter_main', 1),
@@ -400,6 +401,13 @@ class Gen:
                 raise Unsupported('binary op %s' % name)
             mode = op[1] if len(op) > 1 else 'Strict'
             cls, bits, signed = ty_info(rv[2], gterms)
+            if name in ('Min', 'Max'):
+                # upstream: integer Min/Max exist only in Strict mode (anything else is
+                # InvalidOperands); float Min/Max have NaN/±0 rules not implemented here
+                if mode != 'Strict':
+                    raise Unsupported('binary op %s(%s)' % (name, mode))
+                if cls not in ('1', '2', '4', '8'):
+                    raise Unsupported('binary op %s on %r' % (name, rv[2]))
             if name in ('Eq', 'Ne', 'Lt', 'Le', 'Gt', 'Ge'):
                 pass
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)

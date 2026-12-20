@@ -98,6 +98,8 @@ class Gen:
         self.crate_ids = set(self.funcs)
         self.statics = {}
         self.static_inits = []
+        self.crate_decls = {i: (name, data) for i, name, data in decls}
+        self.thread_locals = {}  # item id -> (name, size, align): one zeroed global each (M2)
         for i, name, data in decls:
             self.names[i] = name
             d = M.declaration(data)[0]
@@ -128,27 +130,52 @@ class Gen:
             return ctx['raw'][op[1]]
         return op[1]
 
-    def static_bytes(self, d):
-        init = d[4]
-        if init[0] == 'Aggregate':
-            out = bytearray()
-            for c in init[3]:
-                if c[0] == 'Bytes':
-                    out += c[1]
-                elif c[0] == 'Scalar':
-                    t = c[1]
-                    if t.startswith('Int(U64)') or t in ('Usize',):
-                        out += struct.pack('<Q', c[2] & ((1 << 64) - 1))
-                    elif t == 'Int(U8)':
-                        out += bytes([c[2] & 0xff])
-                    else:
-                        raise Unsupported('static scalar %r' % (t,))
-                else:
-                    raise Unsupported('static constant %r' % (c[0],))
-            return bytes(out)
-        if init[0] == 'Scalar':
-            return struct.pack('<Q', init[2] & ((1 << 64) - 1))
-        raise Unsupported('static init %r' % (init[0],))
+    def static_image(self, d):
+        """(bytes, align) of a Static declaration ('Static', id, terms, ty, initial, writable):
+        its initial constant written at the offsets of its type's layout, laid out in the
+        environment of the static's own terms; padding is zero."""
+        env = self.prog.env((0, d[2]), ())
+        L = self.layout(d[3], env)
+        buf = bytearray(L.size)
+        self.const_into(d[4], L, env, buf, 0)
+        return bytes(buf), L.align
+
+    def const_into(self, c, L, env, buf, off):
+        """Write constant c, whose layout is L, into buf at off."""
+        k = c[0]
+        if k == 'Scalar':
+            n = L.size
+            if n > 16:
+                raise Unsupported('static scalar of %d bytes' % n)
+            buf[off:off + n] = (c[2] & ((1 << (8 * n)) - 1)).to_bytes(n, 'little')
+        elif k == 'Bytes':
+            buf[off:off + len(c[1])] = c[1]
+        elif k == 'Aggregate':
+            CL = self.layout(c[1], env)
+            var, parts = c[2], c[3]
+            if CL.elem is not None:
+                pos = off
+                for p in parts:  # a Bytes part covers len(bytes) / element-size elements
+                    self.const_into(p, CL.elem, env, buf, pos)
+                    pos += len(p[1]) if p[0] == 'Bytes' else CL.elem.size
+            else:
+                if var >= len(CL.variants) or len(CL.variants[var]) != len(parts):
+                    raise Unsupported('static aggregate variant %d with %d parts of %r' % (var, len(parts), CL))
+                for (o, F, _), p in zip(CL.variants[var], parts):
+                    self.const_into(p, F, env, buf, off + o)
+                if CL.tag:
+                    toff, tsize = CL.tag
+                    buf[off + toff:off + toff + tsize] = var.to_bytes(tsize, 'little')
+        elif k == 'Repeat':
+            CL = self.layout(c[1], env)
+            if CL.elem is None or len(c[3]) != 1:
+                raise Unsupported('static Repeat into %r' % (CL,))
+            for i in range(c[2]):
+                self.const_into(c[3][0], CL.elem, env, buf, off + i * CL.elem.size)
+        else:
+            # Function, Table and Static parts are addresses: they need relocations
+            raise Unsupported('static constant %r' % (k,))
+
 
     def pull_static(self, sid):
         """Find a library static (by its static id) in the .rtb declarations (M2)."""
@@ -163,6 +190,21 @@ class Gen:
                     self.lib_statics[d[1]] = (name, d)
         if sid in self.lib_statics:
             self.statics[sid] = self.lib_statics[sid]
+
+    def thread_local_layout(self, tid):
+        """(name, size, align) of the ThreadLocal declaration with item id `tid`, its type laid
+        out in the environment of the item's own terms (upstream thread_local_pointer)."""
+        found = self.crate_decls.get(tid)
+        if found is None:
+            found = next(((name, data) for i, name, data in LIB_DECLS if i == tid), None)
+        if found is None:
+            raise Unsupported('thread local %s not found' % hex(tid))
+        name, data = found
+        d = M.declaration(data)[0]
+        if d[0] != 'ThreadLocal':
+            raise Unsupported('item %s (%s) is a %s, not a thread local' % (hex(tid), name, d[0]))
+        L = self.layout(d[2], self.prog.env((0, d[1]), ()))
+        return (name, L.size, L.align)
 
     def func(self, fid):
         """(name, decoded MIR) of a crate function or a library function from its .rtb body."""
@@ -419,6 +461,15 @@ class Gen:
             dst, rv = s[1], s[2]
             self.rvalue(dst, rv, ctx, ind)
             self.own(dst, ctx, ind)
+        elif k == 'Call' and s[2][0] == 'Indirect':
+            # through a function pointer: every instance has the C type
+            # void (rv_t* ret, const rv_t* a0, ...), so the address is cast to the call's arity
+            dst, fr, args = s[1], s[2], s[3]
+            fp = self.operand_expr_setup(fr[1], ltypes, gterms, ind, 3)
+            argexprs = [self.operand_expr_setup(a, ltypes, gterms, ind, 3) for a in args]
+            sig = 'void (*)(rv_t*%s)' % ''.join(', const rv_t*' for _ in args)
+            self.emit('((%s)(uintptr_t)rt_ptr(%s))(&l%d%s);' % (sig, fp, dst, ''.join(', ' + a for a in argexprs)), ind)
+            self.own(dst, ctx, ind)
         elif k == 'Call':
             dst, fr, args = s[1], s[2], s[3]
             fid, cargs = self.callee(fr, gterms)
@@ -613,6 +664,24 @@ class Gen:
                 # could be the static's declaration id rather than its inner id
                 raise Unsupported('static %s not found' % hex(sid))
             self.emit('rt_static_ptr(&l%d, &st_%x, sizeof st_%x);' % (dst, sid, sid), ind)
+        elif k == 'FunctionPointer':
+            # the address of the instance the reference resolves to statically, as for a direct
+            # call; an Indirect call casts it back. M1 shims have no C function to point at.
+            fid, cargs = self.callee(rv[1], gterms)
+            if self.names.get(fid) in SHIMS and fid not in self.crate_ids:
+                raise Unsupported('function pointer to shim %s' % self.names.get(fid))
+            cname = self.use_instance(fid, cargs)
+            if cname is None:
+                raise Unsupported('function pointer to %s (%s): no body' % (self.names.get(fid), hex(fid)))
+            self.emit('rt_scalar(&l%d, (uint64_t)(uintptr_t)&%s); l%d.addr = rt_get_bits(&l%d);' % (dst, cname, dst, dst), ind)
+        elif k == 'ThreadLocalPointer':
+            # upstream: each thread's first use allocates a zeroed block of the declared type's
+            # layout. M2 is single-threaded (docs/m2-design.md section 6), so every thread local
+            # is one zeroed, writable global of that size and alignment.
+            tid = rv[1]
+            if tid not in self.thread_locals:
+                self.thread_locals[tid] = self.thread_local_layout(tid)
+            self.emit('rt_static_ptr(&l%d, &tl_%x, sizeof tl_%x);' % (dst, tid, tid), ind)
         elif k in ('SizeOf', 'AlignOf'):
             L = self.layout(rv[1], gterms)
             self.emit('rt_scalar(&l%d, %dULL);' % (dst, L.size if k == 'SizeOf' else L.align), ind)
@@ -853,10 +922,16 @@ class Gen:
         out.append('')
         # statics last: lowering the bodies above may have pulled library statics in
         for sid, (name, d) in self.statics.items():
-            data = self.static_bytes(d)
-            if not data:
-                data = bytes(8)
-            out.append('static const uint8_t st_%x[%d] = {%s}; /* %s */' % (sid, len(data), ', '.join(str(b) for b in data), name))
+            # writable statics (d[5]) live in writable memory; the rest stay const. C zeroes
+            # what an initializer leaves out, so trailing zero bytes are not spelled.
+            data, align = self.static_image(d)
+            size, used = max(len(data), 1), len(data.rstrip(b'\0'))
+            init = ' = {%s}' % ', '.join(str(b) for b in data[:used]) if used else (' = {0}' if not d[5] else '')
+            out.append('static %s__declspec(align(%d)) uint8_t st_%x[%d]%s; /* %s%s */'
+                       % ('' if d[5] else 'const ', max(align, 1), sid, size, init, name, ', writable' if d[5] else ''))
+        for tid, (name, size, align) in sorted(self.thread_locals.items()):
+            out.append('static __declspec(align(%d)) uint8_t tl_%x[%d]; /* thread local %s, zeroed */'
+                       % (max(align, 1), tid, max(size, 1), name))
         out.append('')
         for key in done:
             nparams = len(self.funcs[key[0]][1]['params'])

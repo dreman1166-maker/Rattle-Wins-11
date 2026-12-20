@@ -510,6 +510,14 @@ static void rt_bulk(rv_t* d, int op, const rv_t* p, const rv_t* q, const rv_t* s
     rt_scalar(d, 0);
 }
 
+/* a trait object's table pointer -> its table id (mir2c emits each table as a static descriptor
+   holding that id; dispatchers switch on it) */
+static uint64_t rt_table_id(const rv_t* p) {
+    uint64_t a = rt_ptr(p);
+    if (!a) rt_panic("null table pointer");
+    return *(const uint64_t*)(uintptr_t)a;
+}
+
 /* Futex intrinsics under M2's single-threaded contract (docs/m2-design.md §6). Wait reads the
    u32 word, as upstream's wait loads it (a bad pointer faults here too), and returns at once: a
    futex wait may end early, and with no other thread nothing could wake it. Wake has no sleepers

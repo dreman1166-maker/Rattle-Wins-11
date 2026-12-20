@@ -100,6 +100,8 @@ class Gen:
         self.static_inits = []
         self.crate_decls = {i: (name, data) for i, name, data in decls}
         self.thread_locals = {}  # item id -> (name, size, align): one zeroed global each (M2)
+        self.tables = {}         # concrete witness -> table id (Rvalue::TablePointer, closed world)
+        self.dyn_sites = []      # calls whose generic arguments come from a run-time table
         for i, name, data in decls:
             self.names[i] = name
             d = M.declaration(data)[0]
@@ -244,6 +246,67 @@ class Gen:
         if g[0] != 'Known':
             raise Unsupported('generic argument %s (run-time table) in a static call' % g[0])
         return env[g[1]]
+
+    # ---- trait objects (M2): a TablePointer names a concrete witness W; its table is a static
+    # descriptor holding W's table id. A generic argument FromTable(op) is the witness of the table
+    # op points to, TablePart(op, k) part k of it (upstream interpreter operands.rt read_generic).
+    # The program is closed, so a call with such arguments dispatches on the table id over every
+    # table the program makes, each case resolved statically with that table's witness.
+
+    def table_id(self, wit):
+        if wit not in self.tables:
+            self.tables[wit] = len(self.tables)
+        return self.tables[wit]
+
+    @staticmethod
+    def table_operand(fr):
+        """The one operand whose table a call's run-time generic arguments read, or None if all
+        are Known. More than one distinct table operand is refused."""
+        gs = list(fr[2]) if fr[0] == 'Function' else [fr[1]] + list(fr[4]) if fr[0] == 'Method' else []
+        ops = {g[1] for g in gs if g[0] in ('FromTable', 'TablePart')}
+        if len(ops) > 1:
+            raise Unsupported('call reading %d run-time tables' % len(ops))
+        return ops.pop() if ops else None
+
+    def resolve(self, g, env, wit):
+        """A generic argument, with `wit` the witness of the run-time table."""
+        if g[0] == 'Known':
+            return env[g[1]]
+        if g[0] == 'FromTable':
+            return wit
+        if g[0] == 'TablePart':
+            return self.prog.part(wit, g[2], CC.MAX_DEPTH)
+        raise CC.ConcreteError('generic argument %r' % (g,))
+
+    def callee_with(self, fr, env, wit):
+        """(function id, concrete args) of a call target for one run-time table witness; raises
+        ConcreteError when that table cannot serve the call (another trait, no such part)."""
+        if fr[0] == 'Function':
+            return fr[1], tuple(self.resolve(g, env, wit) for g in fr[2])
+        if fr[0] == 'Method':
+            fid, margs = self.prog.method(self.resolve(fr[1], env, wit), fr[2], fr[3])
+            return fid, margs + tuple(self.resolve(g, env, wit) for g in fr[4])
+        raise CC.ConcreteError('call through %s' % fr[0])
+
+    def dyn_cases(self, site):
+        """[(table id, C instance name)] for every table that can serve a dynamic call site."""
+        cases, saved = [], self.current
+        self.current = site['key']
+        try:
+            for wit, tid in list(self.tables.items()):
+                try:
+                    fid, cargs = self.callee_with(site['fr'], site['env'], wit)
+                except CC.ConcreteError:
+                    continue
+                if self.names.get(fid) in SHIMS and fid not in self.crate_ids:
+                    raise Unsupported('dynamic call to shim %s' % self.names.get(fid))
+                cname = self.use_instance(fid, cargs)
+                if cname is None:
+                    raise Unsupported('dynamic call to %s (%s): no body' % (self.names.get(fid), hex(fid)))
+                cases.append((tid, cname))
+        finally:
+            self.current = saved
+        return cases
 
     def emit(self, s, ind):
         self.lines.append('    ' * ind + s)
@@ -470,6 +533,15 @@ class Gen:
             sig = 'void (*)(rv_t*%s)' % ''.join(', const rv_t*' for _ in args)
             self.emit('((%s)(uintptr_t)rt_ptr(%s))(&l%d%s);' % (sig, fp, dst, ''.join(', ' + a for a in argexprs)), ind)
             self.own(dst, ctx, ind)
+        elif k == 'Call' and self.table_operand(s[2]) is not None:
+            # generic arguments from a run-time table: a dispatcher over every table (see dyn_cases)
+            dst, fr, args = s[1], s[2], s[3]
+            top = self.operand_expr_setup(self.table_operand(fr), ltypes, gterms, ind, 3)
+            argexprs = [self.operand_expr_setup(a, ltypes, gterms, ind, 3) for a in args]
+            n = len(self.dyn_sites)
+            self.dyn_sites.append({'fr': fr, 'env': gterms, 'key': self.current, 'nargs': len(args)})
+            self.emit('dyn_%d(rt_table_id(%s), &l%d%s);' % (n, top, dst, ''.join(', ' + a for a in argexprs)), ind)
+            self.own(dst, ctx, ind)
         elif k == 'Call':
             dst, fr, args = s[1], s[2], s[3]
             fid, cargs = self.callee(fr, gterms)
@@ -674,6 +746,14 @@ class Gen:
             if cname is None:
                 raise Unsupported('function pointer to %s (%s): no body' % (self.names.get(fid), hex(fid)))
             self.emit('rt_scalar(&l%d, (uint64_t)(uintptr_t)&%s); l%d.addr = rt_get_bits(&l%d);' % (dst, cname, dst, dst), ind)
+        elif k == 'TablePointer':
+            # the table of the witness the term names: a static descriptor holding its table id
+            try:
+                wit = gterms[rv[1]]
+            except CC.ConcreteError as e:
+                raise Unsupported('TablePointer: %s' % e)
+            tid = self.table_id(wit)
+            self.emit('rt_static_ptr(&l%d, tb_%d, sizeof tb_%d);' % (dst, tid, tid), ind)
         elif k == 'ThreadLocalPointer':
             # upstream: each thread's first use allocates a zeroed block of the declared type's
             # layout. M2 is single-threaded (docs/m2-design.md section 6), so every thread local
@@ -939,19 +1019,26 @@ class Gen:
             raise Unsupported('expected one main, found %d' % len(mains))
         main_name = self.use_instance(mains[0], ())
         done = []
-        while self.pending:
-            key = self.pending.pop(0)
-            done.append(key)
-            name = self.funcs[key[0]][0]
-            try:
-                bodies.append(self.function(key))
-            except Unsupported as e:
-                chain, cur = [], key
-                while self.pulled_by.get(cur) is not None and len(chain) < 12:
-                    cur = self.pulled_by[cur]
-                    chain.append(self.funcs[cur[0]][0])
-                raise Unsupported('%s\n    in %s\n    pulled in by: %s' % (e, name, ' <- '.join(chain) or '(root)'))
-            bodies.append('')
+        cases = []
+        # lower to a fixpoint: a dynamic call's cases can pull in instances that make new tables
+        while True:
+            while self.pending:
+                key = self.pending.pop(0)
+                done.append(key)
+                name = self.funcs[key[0]][0]
+                try:
+                    bodies.append(self.function(key))
+                except Unsupported as e:
+                    chain, cur = [], key
+                    while self.pulled_by.get(cur) is not None and len(chain) < 12:
+                        cur = self.pulled_by[cur]
+                        chain.append(self.funcs[cur[0]][0])
+                    raise Unsupported('%s\n    in %s\n    pulled in by: %s' % (e, name, ' <- '.join(chain) or '(root)'))
+                bodies.append('')
+            ntables = len(self.tables)
+            cases = [self.dyn_cases(site) for site in self.dyn_sites]
+            if not self.pending and len(self.tables) == ntables:
+                break
         for sc, n in sorted(self.syscall_stubs.items()):
             out.append('static void rt_sys_%s(rv_t* d%s) { rt_scalar(d, (uint64_t)-38); } /* ENOSYS: not on Win32 yet */'
                        % (sc, ''.join(', const rv_t* a%d' % i for i in range(n))))
@@ -969,9 +1056,20 @@ class Gen:
             out.append('static __declspec(align(%d)) uint8_t tl_%x[%d]; /* thread local %s, zeroed */'
                        % (max(align, 1), tid, max(size, 1), name))
         out.append('')
+        for wit, tid in sorted(self.tables.items(), key=lambda kv: kv[1]):
+            out.append('static const uint64_t tb_%d[1] = {%dULL}; /* table of %r */' % (tid, tid, wit))
+        out.append('')
         for key in done:
             nparams = len(self.funcs[key[0]][1]['params'])
             out.append('static void %s(rv_t* ret%s); /* %s */' % (self.inst[key], ''.join(', const rv_t* a%d' % i for i in range(nparams)), self.funcs[key[0]][0]))
+        out.append('')
+        # dispatchers of the dynamic call sites: one case per table that can serve the call
+        for n, (site, cs) in enumerate(zip(self.dyn_sites, cases)):
+            ps = ''.join(', const rv_t* a%d' % i for i in range(site['nargs']))
+            ax = ''.join(', a%d' % i for i in range(site['nargs']))
+            body = ' '.join('case %d: %s(ret%s); return;' % (tid, cname, ax) for tid, cname in cs)
+            out.append('static void dyn_%d(uint64_t table, rv_t* ret%s) { switch (table) { %s default: rt_panic("no method for this table"); } } /* in %s */'
+                       % (n, ps, body, self.funcs[site['key'][0]][0] if site['key'] else '?'))
         out.append('')
         out.extend(bodies)
         out.append('void rattle_user_main(void) { rv_t r; memset(&r, 0, sizeof r); %s(&r); rt_finish(&r); }' % main_name)

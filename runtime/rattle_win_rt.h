@@ -390,21 +390,39 @@ static uint64_t rt_tag_read(const uint8_t* p, uint32_t size) { uint64_t v = 0; m
 /* value bytes of an aggregate: inline, or in memory when larger than RT_VAL_BYTES */
 static uint8_t* rt_val_bytes(rv_t* v) { return v->indirect ? (uint8_t*)(uintptr_t)v->addr : v->b; }
 
-static void rt_construct_at(rv_t* d, uint32_t variant, uint32_t size, uint32_t tagoff, uint32_t tagsize,
-                            rv_t* const* f, const uint32_t* offs, const uint32_t* sizes, const char* cls, int n) {
+/* write a variant's tag and fields at their offsets into base (zeroed first: padding is 0) */
+static void rt_fill_fields(rv_t* d, uint8_t* base, uint32_t variant, uint32_t size, uint32_t tagoff, uint32_t tagsize,
+                           rv_t* const* f, const uint32_t* offs, const uint32_t* sizes, const char* cls, int n) {
     int i;
-    if (size > RT_VAL_BYTES) { rt_puts("rattle-win: aggregate larger than an inline value\n"); ExitProcess(101); }
-    memset(d, 0, sizeof *d);
+    memset(base, 0, size);
     d->var = (uint16_t)variant;
     d->nfields = (uint8_t)(n < RT_MAX_FIELDS ? n : RT_MAX_FIELDS);
-    if (tagsize) rt_tag_write(d->b + tagoff, tagsize, variant);
+    if (tagsize) rt_tag_write(base + tagoff, tagsize, variant);
     for (i = 0; i < n; i++) {
         if (i < RT_MAX_FIELDS) { d->foff[i] = (uint16_t)offs[i]; d->fsize[i] = (uint16_t)sizes[i]; }
-        if (cls[i] == 'A') memcpy(d->b + offs[i], rt_bytes(f[i]), sizes[i]);
-        else if (cls[i] == 'p') rt_store_int((uint64_t)(uintptr_t)(d->b + offs[i]), f[i]->addr ? f[i]->addr : rt_get_bits(f[i]), sizes[i]);
-        else memcpy(d->b + offs[i], f[i]->b, sizes[i]);
+        if (cls[i] == 'A') memcpy(base + offs[i], rt_bytes(f[i]), sizes[i]);
+        else if (cls[i] == 'p') rt_store_int((uint64_t)(uintptr_t)(base + offs[i]), f[i]->addr ? f[i]->addr : rt_get_bits(f[i]), sizes[i]);
+        else memcpy(base + offs[i], f[i]->b, sizes[i]);
     }
+}
+static void rt_construct_at(rv_t* d, uint32_t variant, uint32_t size, uint32_t tagoff, uint32_t tagsize,
+                            rv_t* const* f, const uint32_t* offs, const uint32_t* sizes, const char* cls, int n) {
+    if (size > RT_VAL_BYTES) { rt_puts("rattle-win: aggregate larger than an inline value\n"); ExitProcess(101); }
+    memset(d, 0, sizeof *d);
+    rt_fill_fields(d, d->b, variant, size, tagoff, tagsize, f, offs, sizes, cls, n);
     d->addr = (uint64_t)(uintptr_t)d->b;
+}
+static void rt_memmove(uint8_t* d, const uint8_t* s, uint64_t n);
+/* an aggregate larger than an inline value, built in scratch (a field may alias the destination)
+   and then moved into the destination local's own buffer */
+static void rt_construct_big(rv_t* d, uint8_t* scratch, void* buf, uint32_t variant, uint32_t size, uint32_t tagoff,
+                             uint32_t tagsize, rv_t* const* f, const uint32_t* offs, const uint32_t* sizes, const char* cls, int n) {
+    rv_t v;
+    memset(&v, 0, sizeof v);
+    rt_fill_fields(&v, scratch, variant, size, tagoff, tagsize, f, offs, sizes, cls, n);
+    rt_memmove((uint8_t*)buf, scratch, size);
+    v.indirect = 1; v.addr = (uint64_t)(uintptr_t)buf;
+    *d = v;
 }
 
 /* a field of an aggregate value, copied out (never aliasing the source local) */

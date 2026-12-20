@@ -716,10 +716,17 @@ class Gen:
                 sizes = [F.size for o, F, _ in L.variants[var]]
             tagoff, tagsize = L.tag if L.tag else (0, 0)
             arr = ', '.join(exprs) if exprs else '0'
-            self.emit('{ rv_t* fs[] = {%s}; static const uint32_t of[] = {%s}, sz[] = {%s}; '
-                      'rt_construct_at(&l%d, %d, %d, %d, %d, fs, of, sz, "%s", %d); }'
-                      % (arr, ', '.join(map(str, offs)) or '0', ', '.join(map(str, sizes)) or '0',
-                         dst, var, L.size, tagoff, tagsize, clss, n), ind)
+            tables = ('{ rv_t* fs[] = {%s}; static const uint32_t of[] = {%s}, sz[] = {%s}; '
+                      % (arr, ', '.join(map(str, offs)) or '0', ', '.join(map(str, sizes)) or '0'))
+            if L.size > RT_VAL_BYTES:
+                # a big local owns a buffer (see own); the value is built in stack scratch first
+                if dst not in ctx['big']:
+                    raise Unsupported('construct of %d bytes into a local without a buffer' % L.size)
+                self.emit(tables + 'uint64_t cb[%d]; rt_construct_big(&l%d, (uint8_t*)cb, lbuf%d, %d, %d, %d, %d, fs, of, sz, "%s", %d); }'
+                          % ((L.size + 7) // 8, dst, dst, var, L.size, tagoff, tagsize, clss, n), ind)
+            else:
+                self.emit(tables + 'rt_construct_at(&l%d, %d, %d, %d, %d, fs, of, sz, "%s", %d); }'
+                          % (dst, var, L.size, tagoff, tagsize, clss, n), ind)
         elif k == 'Extract':
             src = self.operand_expr_setup(rv[1], ltypes, gterms, ind, 2)
             L = self.layout(self.local_type(rv[1], ctx), gterms)

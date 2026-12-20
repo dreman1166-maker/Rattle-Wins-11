@@ -240,7 +240,17 @@ def declaration(data):
         hides=p.byte()
         d=('Type',g,variants,dict(orders=orders,disc=disc,tag=tagv,align=align,valid=valid,hides=hides))
     elif t==1:
-        d=('Impl',p.u64(),(p.cu32(),p.items(term)),p.items(lambda q:q.cu32()),'consts?','methods?')
+        # full layout per docs/upstream/generics.md section 9
+        trait=p.u64(); g=(p.cu32(),p.items(term)); parts=p.items(lambda q:q.cu32())
+        def impl_const(q):
+            t=q.byte()
+            if t==0: return ('InStatic',q.u64())
+            if t==1: return ('Forwarded',q.cu32(),q.u64(),q.cu32())
+            if t==2: return ('ConstParameter',q.cu32())
+            raise Exception('impl constant %d'%t)
+        consts=p.items(impl_const)
+        methods=p.items(lambda q:(q.u64(),q.items(lambda r:r.cu32())))
+        d=('Impl',dict(trait=trait,generics=g,parts=parts,constants=consts,methods=methods))
     elif t==2:
         d=('ThreadLocal',p.items(term),ty(p))
     elif t==3:

@@ -15,6 +15,7 @@ class Unsupported(Exception):
     pass
 
 import layout as LAY
+import concrete as CC
 
 LIB_BODIES = {}  # function id -> (crate, name, encoded MIR body); filled by load_names
 LIB_DECLS = []   # (id, name, encoded declaration) of every library crate; filled by load_names
@@ -36,18 +37,19 @@ def load_names(libdir):
         LIB_DECLS.extend(ds)
     return names
 
-def ty_info(ty, gterms):
-    """Return (cls, bits, signed) for a MIR type. cls: scalar code or 'A' aggregate or 'p'."""
+def ty_info(ty, env):
+    """Return (cls, bits, signed) for a MIR type in an instance's environment (a concrete.Env).
+    cls: scalar width code, 'b' bool, 'u' unit, 'p' pointer, or 'A' aggregate."""
     if isinstance(ty, str) and ty.startswith('Term('):
-        idx = int(ty[5:-1])
-        if idx >= len(gterms):
-            raise Unsupported('term index %d out of range' % idx)
-        t = gterms[idx]
-        if t[0] == 'Type':
-            return ty_info(t[1], gterms)
-        if t[0] in ('FixedArray', 'Named', 'Array', 'MaybeUninit'):
+        try:
+            v = env.ty(ty)
+        except CC.ConcreteError as e:
+            raise Unsupported('type %s: %s' % (ty, e))
+        if v[0] == 'S':
+            return ty_info(v[1], env)
+        if v[0] in ('Inst', 'Arr', 'MU'):
             return ('A', 0, False)
-        raise Unsupported('term %r' % (t,))
+        raise Unsupported('value of type %s' % CC.short(v))
     if ty == 'Unit': return ('u', 0, False)
     if ty == 'Bool': return ('b', 1, False)
     if ty in ('Usize',): return ('8', 64, False)
@@ -87,6 +89,7 @@ class Gen:
         for i, name, data in fns:
             self.names[i] = name
             self.funcs[i] = (name, M.function(data))
+        self.crate_ids = set(self.funcs)
         self.statics = {}
         self.static_inits = []
         for i, name, data in decls:
@@ -95,9 +98,13 @@ class Gen:
             if d[0] == 'Static':
                 self.statics[d[1]] = (name, d)
         self.lib_statics = None
-        self.pulled_by = {}   # library function id -> the function whose body called it
-        self.current = None   # function being lowered
-        self.lay = LAY.Layouts(LAY.collect_types(list(decls) + LIB_DECLS, M.declaration))
+        self.pulled_by = {}   # instance key -> the instance whose body called it
+        self.current = None   # instance being lowered
+        self.inst = {}        # instance key (fid, concrete args) -> C function name
+        self.pending = []
+        alld = list(decls) + LIB_DECLS
+        self.lay = LAY.Layouts(LAY.collect_types(alld, M.declaration), LAY.collect_impls(alld, M.declaration))
+        self.prog = self.lay.prog
         self.crate = None
         self.lines = []
         self.tmp = 0
@@ -150,17 +157,44 @@ class Gen:
         if sid in self.lib_statics:
             self.statics[sid] = self.lib_statics[sid]
 
-    def pull_library(self, fid, gargs):
-        """Lower a library function from its .rtb body instead of refusing it (M2)."""
-        if fid not in LIB_BODIES:
-            return  # falls through to the 'outside the boundary' refusal
-        if gargs:
-            raise Unsupported('generic call to %s with %d generic args (instantiation is the next M2 slice)'
-                              % (self.names.get(fid, hex(fid)), len(gargs)))
-        lib, name, data = LIB_BODIES[fid]
-        self.funcs[fid] = (name, M.function(data))
-        self.pulled_by[fid] = self.current
-        self.pending.append(fid)
+    def func(self, fid):
+        """(name, decoded MIR) of a crate function or a library function from its .rtb body."""
+        if fid not in self.funcs:
+            if fid not in LIB_BODIES:
+                return None
+            lib, name, data = LIB_BODIES[fid]
+            self.funcs[fid] = (name, M.function(data))
+        return self.funcs[fid]
+
+    def use_instance(self, fid, args):
+        """The C name of function fid instantiated at the concrete args, queued for lowering
+        the first time it is used (whole-program monomorphization, M2). None if no body."""
+        if self.func(fid) is None:
+            return None
+        key = (fid, tuple(args))
+        if key not in self.inst:
+            self.inst[key] = 'fn_%x_%d' % (fid, len(self.inst))
+            self.pulled_by[key] = self.current
+            self.pending.append(key)
+        return self.inst[key]
+
+    def callee(self, fr, env):
+        """Resolve a call target statically -> (function id, concrete args)."""
+        try:
+            if fr[0] == 'Function':
+                return fr[1], tuple(self.known(g, env) for g in fr[2])
+            if fr[0] == 'Method':
+                wit = self.known(fr[1], env)
+                fid, margs = self.prog.method(wit, fr[2], fr[3])
+                return fid, margs + tuple(self.known(g, env) for g in fr[4])
+        except CC.ConcreteError as e:
+            raise Unsupported('callee %s: %s' % (fr[0], e))
+        raise Unsupported('call through %s (dyn tables are the next slice)' % fr[0])
+
+    def known(self, g, env):
+        if g[0] != 'Known':
+            raise Unsupported('generic argument %s (run-time table) in a static call' % g[0])
+        return env[g[1]]
 
     def emit(self, s, ind):
         self.lines.append('    ' * ind + s)
@@ -236,14 +270,14 @@ class Gen:
             self.rvalue(dst, rv, ctx, ind)
         elif k == 'Call':
             dst, fr, args = s[1], s[2], s[3]
-            if fr[0] != 'Function':
-                raise Unsupported('call through %s' % fr[0])
-            callee = self.names.get(fr[1])
+            fid, cargs = self.callee(fr, gterms)
+            callee = self.names.get(fid)
             argexprs = [self.operand_expr_setup(a, ltypes, gterms, ind, 3) for a in args]
-            if callee not in SHIMS and fr[1] not in self.funcs:
-                self.pull_library(fr[1], fr[2])
-            if fr[1] in self.funcs:
-                self.emit('fn_%x(&l%d%s);' % (fr[1], dst, ''.join(', ' + a for a in argexprs)), ind)
+            # M1 boundary shims still intercept their std functions (to be replaced by real
+            # lowering + system-call shims); everything else is an instance
+            cname = None if (callee in SHIMS and fid not in self.crate_ids) else self.use_instance(fid, cargs)
+            if cname:
+                self.emit('%s(&l%d%s);' % (cname, dst, ''.join(', ' + a for a in argexprs)), ind)
             elif callee in SHIMS:
                 fn, arity = SHIMS[callee]
                 if fn == 'rt_call_exit' or fn == 'rt_call_failed_operator':
@@ -258,7 +292,7 @@ class Gen:
                 else:
                     self.emit('%s(&l%d, %s);' % (fn, dst, argexprs[-1] if fn != 'rt_call_leave_main' else argexprs[0]), ind)
             else:
-                raise Unsupported('call to %s (%s) is outside the M1 boundary shims' % (callee, hex(fr[1])))
+                raise Unsupported('call to %s (%s): no body in the crate or the library .rtb files' % (callee, hex(fid)))
         elif k == 'Store':
             pl, val = s[1], s[2]
             nm, L = self.place(pl, ltypes, gterms, ind)
@@ -378,8 +412,20 @@ class Gen:
                 # could be the static's declaration id rather than its inner id
                 raise Unsupported('static %s not found' % hex(sid))
             self.emit('rt_static_ptr(&l%d, &st_%x, sizeof st_%x);' % (dst, sid, sid), ind)
+        elif k in ('SizeOf', 'AlignOf'):
+            L = self.layout(rv[1], gterms)
+            self.emit('rt_scalar(&l%d, %dULL);' % (dst, L.size if k == 'SizeOf' else L.align), ind)
+        elif k in ('SizeFrom', 'AlignFrom'):
+            try:
+                L = self.lay.c(self.known(rv[1], gterms))
+            except (LAY.LayoutError, CC.ConcreteError) as e:
+                raise Unsupported('%s: %s' % (k, e))
+            self.emit('rt_scalar(&l%d, %dULL);' % (dst, L.size if k == 'SizeFrom' else L.align), ind)
         elif k == 'ConstValue':
-            t = gterms[rv[1]]
+            try:
+                t = gterms[rv[1]]
+            except CC.ConcreteError as e:
+                raise Unsupported('ConstValue: %s' % e)
             if t[0] != 'Const':
                 raise Unsupported('ConstValue of %r' % (t,))
             self.emit('rt_scalar(&l%d, %dULL);' % (dst, t[1]), ind)
@@ -455,24 +501,28 @@ class Gen:
         else:
             raise Unsupported('rvalue %s' % k)
 
-    def function(self, fid):
-        name, f = self.funcs[fid]
-        self.current = fid
+    def function(self, key):
+        fid, args = key
+        name, f = self.func(fid)
+        self.current = key
         if f['entry'] != 'Start':
             raise Unsupported('coroutine entry in %s' % name)
-        gterms = f['generics'][1]
+        try:
+            gterms = self.prog.env(f['generics'], args)  # this instance's concrete environment
+        except CC.ConcreteError as e:
+            raise Unsupported('instantiate %s: %s' % (name, e))
         ltypes = [ty_info(t, gterms) for t in f['params']] + [ty_info(t, gterms) for t in f['vars']]
         self.lines = []
         nloc = len(ltypes)
-        self.emit('/* %s */' % name, 0)
-        self.emit('static void fn_%x(rv_t* ret%s) {' % (fid, ''.join(', const rv_t* a%d' % i for i in range(len(f['params'])))), 0)
+        self.emit('/* %s%s */' % (name, '<%s>' % ', '.join(CC.short(a) for a in args) if args else ''), 0)
+        self.emit('static void %s(rv_t* ret%s) {' % (self.inst[key], ''.join(', const rv_t* a%d' % i for i in range(len(f['params'])))), 0)
         self.emit('rv_t %s;' % ', '.join('l%d' % i for i in range(max(nloc, 1))), 1)
         self.emit('memset(&%s, 0, sizeof l0);' % 'l0', 1)
         for i in range(1, nloc):
             self.emit('memset(&l%d, 0, sizeof l%d);' % (i, i), 1)
         for i in range(len(f['params'])):
             self.emit('rt_copy(&l%d, a%d);' % (i, i), 1)
-        ctx = {'ltypes': ltypes, 'gterms': gterms, 'depth': [], 'id': fid,
+        ctx = {'ltypes': ltypes, 'gterms': gterms, 'depth': [], 'id': len(self.inst) and list(self.inst).index(key),
                'raw': list(f['params']) + list(f['vars'])}
         self.body(f['body'], ctx, 1)
         self.emit('}', 0)
@@ -481,28 +531,26 @@ class Gen:
     def generate(self):
         out = ['/* generated by mir2c.py from %s - M2 whole-program lowering (unverified) */' % self.header,
                '#include "rattle_win_rt.h"', '']
-        main_id = None
         bodies = []
-        # crate functions first; each may pull reachable library functions onto the worklist
-        self.pending = [fid for fid in self.funcs if not self.funcs[fid][0].startswith('global::')]
-        done = set()
+        # the root is the crate's main; every other instance is reached from it
+        mains = [i for i in self.crate_ids if self.funcs[i][0].endswith('::main') and self.funcs[i][1]['generics'][0] == 0]
+        if len(mains) != 1:
+            raise Unsupported('expected one main, found %d' % len(mains))
+        main_name = self.use_instance(mains[0], ())
+        done = []
         while self.pending:
-            fid = self.pending.pop(0)
-            if fid in done:
-                continue
-            done.add(fid)
-            name = self.funcs[fid][0]
+            key = self.pending.pop(0)
+            done.append(key)
+            name = self.funcs[key[0]][0]
             try:
-                bodies.append(self.function(fid))
+                bodies.append(self.function(key))
             except Unsupported as e:
-                chain, cur = [], fid
-                while cur in self.pulled_by and len(chain) < 12:
+                chain, cur = [], key
+                while self.pulled_by.get(cur) is not None and len(chain) < 12:
                     cur = self.pulled_by[cur]
-                    chain.append(self.funcs[cur][0])
-                raise Unsupported('%s\n    in %s\n    pulled in by: %s' % (e, name, ' <- '.join(chain) or '(crate)'))
+                    chain.append(self.funcs[cur[0]][0])
+                raise Unsupported('%s\n    in %s\n    pulled in by: %s' % (e, name, ' <- '.join(chain) or '(root)'))
             bodies.append('')
-            if name.endswith('::main') and fid not in LIB_BODIES:
-                main_id = fid
         # statics last: lowering the bodies above may have pulled library statics in
         for sid, (name, d) in self.statics.items():
             data = self.static_bytes(d)
@@ -510,14 +558,12 @@ class Gen:
                 data = bytes(8)
             out.append('static const uint8_t st_%x[%d] = {%s}; /* %s */' % (sid, len(data), ', '.join(str(b) for b in data), name))
         out.append('')
-        for fid in done:
-            nparams = len(self.funcs[fid][1]['params'])
-            out.append('static void fn_%x(rv_t* ret%s); /* %s */' % (fid, ''.join(', const rv_t* a%d' % i for i in range(nparams)), self.funcs[fid][0]))
+        for key in done:
+            nparams = len(self.funcs[key[0]][1]['params'])
+            out.append('static void %s(rv_t* ret%s); /* %s */' % (self.inst[key], ''.join(', const rv_t* a%d' % i for i in range(nparams)), self.funcs[key[0]][0]))
         out.append('')
         out.extend(bodies)
-        if main_id is None:
-            raise Unsupported('no main')
-        out.append('void rattle_user_main(void) { rv_t r; memset(&r, 0, sizeof r); fn_%x(&r); rt_finish(&r); }' % main_id)
+        out.append('void rattle_user_main(void) { rv_t r; memset(&r, 0, sizeof r); %s(&r); rt_finish(&r); }' % main_name)
         return '\n'.join(out) + '\n'
 
 def rt_size(cls):

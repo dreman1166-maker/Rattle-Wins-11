@@ -3,8 +3,9 @@
 
 The whole program is lowered by mir2c, so a layout only has to be consistent across the
 program (and with what std hands to the Win32 shims, which see scalars and byte buffers).
-Rules, from the MIR Type declarations (variants of field types, per-variant field memory
-order, alignment):
+Layouts are computed from concrete values (tools/concrete.py), so a generic type is laid
+out at its concrete arguments. Rules, from the MIR Type declarations (variants of field
+types, per-variant field memory order, alignment):
   * scalars: natural size and alignment; Unit is 0 bytes, align 1
   * struct (one variant, no tag): fields placed in the declared memory order, each at its
     alignment; size rounded up to the largest alignment (and the declared one)
@@ -12,7 +13,9 @@ order, alignment):
     as fits the count; each variant's fields placed after it, in memory order; size = largest
     variant rounded to the alignment. (No niche packing yet: see NOTES at the bottom.)
   * arrays: element size * length, element alignment; MaybeUninit<T> is laid out as T.
+Checked against the Linux reference build by tests/test_layout.py.
 """
+import concrete as C
 
 class LayoutError(Exception):
     pass
@@ -36,7 +39,7 @@ def up(x, a):
 class Layout:
     def __init__(self, size, align, variants=None, tag=None, elem=None, count=None, kind='scalar'):
         self.size, self.align = size, align
-        self.variants = variants or []   # per variant: list of (offset, field Layout, field type)
+        self.variants = variants or []   # per variant: list of (offset, field Layout, field concrete)
         self.tag = tag                   # (offset, size) or None
         self.elem, self.count = elem, count
         self.kind = kind
@@ -46,108 +49,84 @@ class Layout:
             [[(o, f.size) for o, f, _ in v] for v in self.variants])
 
 class Layouts:
-    """types: Named id -> ('Type', (count, terms), variants, info) declaration."""
-    def __init__(self, types):
+    def __init__(self, types, impls=None):
         self.types = types
+        self.prog = C.Program(types, impls or {})
         self.memo = {}
 
-    # A scope is (gcount, terms, args): Term(i) with i < gcount is generic parameter i, bound to
-    # args[i] (a Layout); Term(i) with i >= gcount is terms[i - gcount]. Index references inside
-    # those terms (Named args, Array element/length) use the same numbering. A function's
-    # generics (gcount, terms) form its scope; a non-generic function has gcount 0.
+    def env_of(self, scope):
+        """An Env from an Env, or from a plain list of terms (a scope with no parameters)."""
+        if isinstance(scope, C.Env):
+            return scope
+        return self.prog.env((0, scope), ())
 
-    def of(self, ty, scope, env=None):
-        """Layout of a MIR type (string such as 'Int(U32)' or 'Term(k)') in a scope (or in a
-        plain list of terms, meaning a scope with no generic parameters)."""
-        scope = as_scope(scope)
-        s = scalar(ty)
-        if s is not None:
-            return Layout(s[0], s[1])
-        if ty.startswith('Term('):
-            return self.term(int(ty[5:-1]), scope)
-        raise LayoutError('type %r' % (ty,))
-
-    def term(self, idx, scope, env=None):
-        gcount, terms, args = as_scope(scope)
-        if idx < gcount:
-            if idx >= len(args) or args[idx] is None:
-                raise LayoutError('generic parameter %d is unbound (generic body not instantiated)' % idx)
-            return args[idx]
-        j = idx - gcount
-        if j >= len(terms):
-            raise LayoutError('term %d out of range (%d params + %d terms)' % (idx, gcount, len(terms)))
-        sc = (gcount, terms, args)
-        t = terms[j]
-        k = t[0]
-        if k in ('Type', 'MaybeUninit'):
-            return self.of(t[1], sc)
-        if k == 'FixedArray':
-            e = self.of(t[1], sc)
-            return Layout(e.size * t[2], e.align, elem=e, count=t[2], kind='array')
-        if k == 'Array':
-            e = self.term(t[1], sc)
-            n = self.const(t[2], sc)
-            return Layout(e.size * n, e.align, elem=e, count=n, kind='array')
-        if k == 'Const':
-            raise LayoutError('const term %r used as a type' % (t,))
-        if k == 'Impl':
-            # a trait witness passed as a type argument (e.g. a Box's allocator impl):
-            # it selects code, not bytes. Only an error if something lays out a value of it.
-            return Layout(0, 1, kind='impl')
-        if k == 'Named':
-            if t[2]:
-                # a generic type's layout depends only on its arguments' layouts
-                a = [self.term(x, sc) for x in t[2]]
-                return self.named(t[1], tuple(repr(x) for x in a), a)
-            return self.named(t[1], (), [])
-        raise LayoutError('term %r' % (t,))
-
-    def const(self, idx, scope):
-        gcount, terms, args = as_scope(scope)
-        if idx < gcount:
-            v = args[idx] if idx < len(args) else None
-            if isinstance(v, int):
-                return v
-            raise LayoutError('const generic parameter %d is unbound' % idx)
-        t = terms[idx - gcount]
-        if t[0] != 'Const':
-            raise LayoutError('array length term %r' % (t,))
-        return t[1]
-
-    def named(self, nid, key, arg_layouts):
-        mk = (nid, key)
-        if mk in self.memo:
-            if self.memo[mk] is None:
-                raise LayoutError('recursive type %x without indirection' % nid)
-            return self.memo[mk]
-        if nid not in self.types:
-            raise LayoutError('no declaration for type %x' % nid)
-        self.memo[mk] = None  # in progress: seeing it again means direct recursion
+    def concrete(self, ty, scope):
         try:
-            L = self._named(nid, arg_layouts)
-        except Exception:
-            del self.memo[mk]  # do not poison later lookups with a failure
-            raise
-        self.memo[mk] = L
+            return self.env_of(scope).ty(ty)
+        except C.ConcreteError as e:
+            raise LayoutError(str(e))
+
+    def of(self, ty, scope):
+        """Layout of a MIR type (such as 'Int(U32)' or 'Term(k)') in a scope."""
+        return self.c(self.concrete(ty, scope))
+
+    def term(self, idx, scope):
+        try:
+            return self.c(self.env_of(scope)[idx])
+        except C.ConcreteError as e:
+            raise LayoutError(str(e))
+
+    def c(self, v):
+        """Layout of a concrete value."""
+        k = v[0]
+        if k == 'S':
+            s = scalar(v[1])
+            if s is None:
+                raise LayoutError('type %r' % (v[1],))
+            return Layout(s[0], s[1])
+        if k == 'Arr':
+            e = self.c(v[1])
+            return Layout(e.size * v[2], e.align, elem=e, count=v[2], kind='array')
+        if k == 'MU':
+            return self.c(v[1])
+        if k == 'Wit':
+            # a trait witness passed as a type argument: it selects code, not bytes
+            return Layout(0, 1, kind='impl')
+        if k == 'Inst':
+            return self.named(v)
+        raise LayoutError('no layout for %s' % (C.short(v),))
+
+    def named(self, v):
+        if v in self.memo:
+            if self.memo[v] is None:
+                raise LayoutError('recursive type %s without indirection' % C.short(v))
+            return self.memo[v]
+        if v[1] not in self.types:
+            raise LayoutError('no declaration for type %x' % v[1])
+        self.memo[v] = None  # in progress: seeing it again means direct recursion
+        try:
+            L = self._named(v)
+        except (LayoutError, C.ConcreteError) as e:
+            del self.memo[v]  # do not poison later lookups with a failure
+            raise LayoutError(str(e))
+        self.memo[v] = L
         return L
 
-    def _named(self, nid, arg_layouts):
-        d = self.types[nid]
-        (gcount, dterms), variants, info = d[1], d[2], d[3]
-        if gcount and not arg_layouts:
-            raise LayoutError('generic type %x used without arguments' % nid)
+    def _named(self, v):
+        d = self.types[v[1]]
+        generics, variants, info = d[1], d[2], d[3]
+        env = self.prog.env(generics, v[2])
 
-        scope = (gcount, dterms, list(arg_layouts))
-
-        def field_layout(fty):
-            F = self.of(fty, scope)
+        def field(fty):
+            fc = env.ty(fty)
+            F = self.c(fc)
             if F.kind == 'impl':
-                raise LayoutError('field of type %x is a trait witness, not a value' % nid)
-            return F
+                raise LayoutError('field of %s is a trait witness, not a value' % C.short(v))
+            return F, fc
 
-        fls = [[field_layout(f) for f in v] for v in variants]
+        fls = [[field(f) for f in var] for var in variants]
         orders = info['orders']
-        align = max([1, info['align'] or 1] + [f.align for v in fls for f in v])
+        align = max([1, info['align'] or 1] + [F.align for var in fls for F, _ in var])
         tag = None
         start = 0
         if len(variants) > 1:
@@ -158,22 +137,17 @@ class Layouts:
             align = max(align, tsize)
         outv = []
         size = start
-        for vi, v in enumerate(fls):
-            order = orders[vi] if vi < len(orders) and orders[vi] else list(range(len(v)))
-            offs = [0] * len(v)
+        for vi, var in enumerate(fls):
+            order = orders[vi] if vi < len(orders) and orders[vi] else list(range(len(var)))
+            offs = [0] * len(var)
             pos = start
             for fi in order:
-                pos = up(pos, v[fi].align)
+                pos = up(pos, var[fi][0].align)
                 offs[fi] = pos
-                pos += v[fi].size
+                pos += var[fi][0].size
             size = max(size, pos)
-            outv.append([(offs[fi], v[fi], variants[vi][fi]) for fi in range(len(v))])
+            outv.append([(offs[fi], var[fi][0], var[fi][1]) for fi in range(len(var))])
         return Layout(up(size, align), align, variants=outv, tag=tag, kind='enum' if tag else 'struct')
-
-def as_scope(scope):
-    if isinstance(scope, tuple) and len(scope) == 3 and isinstance(scope[0], int):
-        return scope
-    return (0, scope, [])
 
 def collect_types(decl_iter, declaration):
     """decl_iter yields (id, name, data); returns Named id -> Type declaration."""
@@ -185,6 +159,18 @@ def collect_types(decl_iter, declaration):
             continue
         if d[0] == 'Type':
             out[i] = d
+    return out
+
+def collect_impls(decl_iter, declaration):
+    """Impl id -> {'trait', 'generics', 'parts', 'constants', 'methods'} (full decode)."""
+    out = {}
+    for i, name, data in decl_iter:
+        try:
+            d = declaration(data)[0]
+        except Exception:
+            continue
+        if d[0] == 'Impl':
+            out[i] = d[1]
     return out
 
 # NOTES

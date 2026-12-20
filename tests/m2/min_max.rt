@@ -1,0 +1,24 @@
+// M2 targeted regression: integer min/max, which MIR lowers to Binary Min(Strict)/Max(Strict).
+// Values are chosen so that a signed/unsigned mix-up changes the result (vec_string's blocker).
+#![dialect(Rust)]
+
+fn max_i32(a: i32, b: i32) -> i32 { a.max(b) }
+fn min_i32(a: i32, b: i32) -> i32 { a.min(b) }
+fn max_u64(a: u64, b: u64) -> u64 { a.max(b) }
+fn min_u64(a: u64, b: u64) -> u64 { a.min(b) }
+fn max_u8(a: u8, b: u8) -> u8 { a.max(b) }
+fn max_i8(a: i8, b: i8) -> i8 { a.max(b) }
+fn min_usize(a: usize, b: usize) -> usize { a.min(b) }
+
+fn main() {
+    let big: u64 = 0xFFFF_FFFF_FFFF_FFF0;
+    let r1 = max_i32(-5, 7);                            // 7
+    let r2 = min_i32(-5, 7) + 10;                       // 5
+    let r3 = if max_u64(3, big) == big { 1 } else { 0 };  // 1 (unsigned: big is larger)
+    let r4 = min_u64(3, big) as i32;                    // 3
+    let r5 = max_u8(200, 100) as i32 - 190;             // 10 (unsigned at 8 bits)
+    let r6 = max_i8(-100, 50) as i32;                   // 50 (signed at 8 bits)
+    let r7 = min_usize(9, 4) as i32;                    // 4
+    // 7 + 5 + 1 + 3 + 10 + 50 + 4 = 80
+    std::process::exit(r1 + r2 + r3 + r4 + r5 + r6 + r7);
+}

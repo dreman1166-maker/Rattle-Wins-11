@@ -1,0 +1,31 @@
+// M2 targeted regression: std::fs over the file system calls (openat, read, write, fstat,
+// close, unlinkat), checking what fs_roundtrip's happy path does not: errno -> ErrorKind for a
+// missing file (read and remove), open flags (create_new twice -> AlreadyExists), and a read
+// sized through fstat. No println!.
+#![dialect(Rust)]
+use std::fs;
+use std::io::ErrorKind;
+
+fn main() {
+    let missing = "rattle_m2_fs_errors_missing.txt";
+    let path = "rattle_m2_fs_errors.txt";
+    let a = match fs::read_to_string(missing) {
+        Err(e) => if e.kind() == ErrorKind::NotFound { 10 } else { 1 },
+        Ok(_) => 2,
+    };
+    let b = match fs::remove_file(missing) {
+        Err(e) => if e.kind() == ErrorKind::NotFound { 20 } else { 3 },
+        Ok(_) => 4,
+    };
+    let first = fs::OpenOptions::new().write(true).create_new(true).open(path);
+    let again = fs::OpenOptions::new().write(true).create_new(true).open(path);
+    let c = match (first, again) {
+        (Ok(_), Err(e)) => if e.kind() == ErrorKind::AlreadyExists { 40 } else { 5 },
+        _ => 6,
+    };
+    fs::write(path, [b'x'; 300]).unwrap();                // truncates the created file
+    let back = fs::read(path).unwrap();
+    let d = if back.len() == 300 && back[299] == b'x' { 30 } else { 7 };
+    fs::remove_file(path).unwrap();
+    std::process::exit(a + b + c + d);                    // 10 + 20 + 40 + 30 = 100
+}

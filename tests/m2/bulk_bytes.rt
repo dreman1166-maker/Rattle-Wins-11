@@ -1,0 +1,25 @@
+// M2 targeted regression: the byte intrinsics MIR lowers to Statement::Bulk (vec_string's
+// blocker): CopyBytes (memmove, overlap allowed), CopyNonoverlapping, FillBytes, CompareBytes.
+#![dialect(Rust)]
+
+fn main() {
+    let mut a: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut b: [u8; 8] = [0; 8];
+    unsafe {
+        // CopyNonoverlapping: b = a
+        core::ptr::copy_nonoverlapping(a.as_ptr(), b.as_mut_ptr(), 8);
+        // CopyBytes with overlap, forward: a[2..7] = old a[0..5] -> [1,2,1,2,3,4,5,8]
+        core::ptr::copy(a.as_ptr(), a.as_mut_ptr().add(2), 5);
+        // FillBytes: b[5..8] = 9 -> [1,2,3,4,5,9,9,9]
+        core::ptr::write_bytes(b.as_mut_ptr().add(5), 9, 3);
+    }
+    // a = [1,2,1,2,3,4,5,8], b = [1,2,3,4,5,9,9,9]
+    let sa = a[0] as i32 + a[1] as i32 + a[2] as i32 + a[3] as i32 + a[4] as i32
+        + a[5] as i32 + a[6] as i32 + a[7] as i32;          // 26
+    let sb = b[5] as i32 + b[6] as i32 + b[7] as i32 + b[0] as i32;  // 28
+    // CompareBytes through slice equality / ordering
+    let eq = if a[0..2] == b[0..2] { 1 } else { 0 };        // 1
+    let ne = if a[..] == b[..] { 0 } else { 2 };            // 2
+    let lt = if a[..] < b[..] { 4 } else { 0 };             // 4 (1,2,1 < 1,2,3)
+    std::process::exit(sa + sb + eq + ne + lt);             // 26 + 28 + 1 + 2 + 4 = 61
+}

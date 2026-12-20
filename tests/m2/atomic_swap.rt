@@ -1,0 +1,25 @@
+// M2 targeted regression: atomic swap, which MIR lowers to Intrinsic(Swap(Ordering, Ty))
+// (pointer, new) -> old value (layout_sizes's blocker). Values are observed only through what
+// swap returns, so the test needs no atomic load. Widths 8, 32, 64 and bool.
+#![dialect(Rust)]
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+fn main() {
+    let a = AtomicU32::new(5);
+    let o1 = a.swap(7, Ordering::SeqCst);               // 5
+    let o2 = a.swap(9, Ordering::SeqCst);               // 7 (the first swap stored)
+    let b = AtomicU8::new(200);
+    let o3 = b.swap(3, Ordering::Relaxed);              // 200 (unsigned at 8 bits)
+    let o4 = b.swap(0, Ordering::AcqRel);               // 3
+    let c = AtomicU64::new((1u64 << 40) | 4);
+    let o5 = c.swap(6, Ordering::SeqCst);               // 2^40 + 4 (all 64 bits kept)
+    let o6 = c.swap(0, Ordering::SeqCst);               // 6
+    let d = AtomicBool::new(true);
+    let o7 = d.swap(false, Ordering::SeqCst);           // true
+    let o8 = d.swap(true, Ordering::SeqCst);            // false
+    let r = o1 as i32 + o2 as i32 + (o3 as i32 - 190) + o4 as i32
+        + (o5 >> 40) as i32 + (o5 & 0xff) as i32 + o6 as i32
+        + if o7 { 16 } else { 0 } + if o8 { 0 } else { 32 };
+    // 5 + 7 + 10 + 3 + 1 + 4 + 6 + 16 + 32 = 84
+    std::process::exit(r);
+}

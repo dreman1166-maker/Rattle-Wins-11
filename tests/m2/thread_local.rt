@@ -1,0 +1,15 @@
+// M2 targeted regression: a thread_local! key (std's stdout lock reaches the same path through
+// HOLDS_OUTPUT's LocalKey::access): Rvalue::ThreadLocalPointer for the slot, and what the slot's
+// access needs after it. M2 is single-threaded, so the slot is one zeroed global.
+#![dialect(Rust)]
+use std::cell::Cell;
+
+thread_local! {
+    static COUNT: Cell<u32> = Cell::new(5);
+}
+
+fn main() {
+    COUNT.set(COUNT.get() + 7);                                  // first use runs the initializer: 5 + 7 = 12
+    let v = COUNT.with(|c| { c.set(c.get() * 3); c.get() });     // 36
+    std::process::exit(v as i32 + COUNT.get() as i32);           // 36 + 36 = 72
+}

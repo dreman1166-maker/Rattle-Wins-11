@@ -103,6 +103,7 @@ class Gen:
         self.tables = {}         # concrete witness -> table id (Rvalue::TablePointer, closed world)
         self.dyn_sites = []      # calls whose generic arguments come from a run-time table
         self.dyn_sizes = []      # SizeFrom/AlignFrom of a run-time table's witness or part
+        self.static_images = {}  # static id -> (bytes, align, relocations), made in generate
         for i, name, data in decls:
             self.names[i] = name
             d = M.declaration(data)[0]
@@ -139,12 +140,45 @@ class Gen:
         environment of the static's own terms; padding is zero."""
         env = self.prog.env((0, d[2]), ())
         L = self.layout(d[3], env)
-        buf = bytearray(L.size)
-        self.const_into(d[4], L, env, buf, 0)
-        return bytes(buf), L.align
+        buf, relocs = bytearray(L.size), []
+        self.const_into(d[4], L, env, buf, 0, relocs)
+        return bytes(buf), L.align, relocs
 
-    def const_into(self, c, L, env, buf, off):
-        """Write constant c, whose layout is L, into buf at off."""
+    def address_part(self, c, L, env, off, relocs):
+        """A constant that is an address (upstream statics.rt: Static(id, offset) points into
+        another static, Function to an instance, Table to a trait object's table): its 8 bytes
+        are patched at startup by rt_relocate_statics, since C cannot spell an address in a
+        byte array. Records (offset, C expression of the address)."""
+        if L.size != 8:
+            raise Unsupported('static address constant %r in %d bytes' % (c[0], L.size))
+        k = c[0]
+        if k == 'Static':
+            sid, add = c[1], c[2]
+            if sid not in self.statics:
+                self.pull_static(sid)
+            if sid not in self.statics:
+                raise Unsupported('static constant points to static %s, not found' % hex(sid))
+            relocs.append((off, '(uint64_t)(uintptr_t)st_%x + %dULL' % (sid, add)))
+        elif k == 'Function':
+            try:
+                cargs = tuple(env[i] for i in c[2])
+            except CC.ConcreteError as e:
+                raise Unsupported('static function constant: %s' % e)
+            if self.names.get(c[1]) in SHIMS and c[1] not in self.crate_ids:
+                raise Unsupported('static function constant to shim %s' % self.names.get(c[1]))
+            cname = self.use_instance(c[1], cargs)
+            if cname is None:
+                raise Unsupported('static function constant %s (%s): no body' % (self.names.get(c[1]), hex(c[1])))
+            relocs.append((off, '(uint64_t)(uintptr_t)&%s' % cname))
+        else:  # Table
+            try:
+                wit = env[c[1]]
+            except CC.ConcreteError as e:
+                raise Unsupported('static table constant: %s' % e)
+            relocs.append((off, '(uint64_t)(uintptr_t)tb_%d' % self.table_id(wit)))
+
+    def const_into(self, c, L, env, buf, off, relocs):
+        """Write constant c, whose layout is L, into buf at off; addresses go to relocs."""
         k = c[0]
         if k == 'Scalar':
             n = L.size
@@ -159,13 +193,13 @@ class Gen:
             if CL.elem is not None:
                 pos = off
                 for p in parts:  # a Bytes part covers len(bytes) / element-size elements
-                    self.const_into(p, CL.elem, env, buf, pos)
+                    self.const_into(p, CL.elem, env, buf, pos, relocs)
                     pos += len(p[1]) if p[0] == 'Bytes' else CL.elem.size
             else:
                 if var >= len(CL.variants) or len(CL.variants[var]) != len(parts):
                     raise Unsupported('static aggregate variant %d with %d parts of %r' % (var, len(parts), CL))
                 for (o, F, _), p in zip(CL.variants[var], parts):
-                    self.const_into(p, F, env, buf, off + o)
+                    self.const_into(p, F, env, buf, off + o, relocs)
                 if CL.tag:
                     toff, tsize = CL.tag
                     buf[off + toff:off + toff + tsize] = var.to_bytes(tsize, 'little')
@@ -174,9 +208,10 @@ class Gen:
             if CL.elem is None or len(c[3]) != 1:
                 raise Unsupported('static Repeat into %r' % (CL,))
             for i in range(c[2]):
-                self.const_into(c[3][0], CL.elem, env, buf, off + i * CL.elem.size)
+                self.const_into(c[3][0], CL.elem, env, buf, off + i * CL.elem.size, relocs)
+        elif k in ('Static', 'Function', 'Table'):
+            self.address_part(c, L, env, off, relocs)
         else:
-            # Function, Table and Static parts are addresses: they need relocations
             raise Unsupported('static constant %r' % (k,))
 
 
@@ -1061,21 +1096,30 @@ class Gen:
                 bodies.append('')
             ntables = len(self.tables)
             cases = [self.dyn_cases(site) for site in self.dyn_sites]
-            if not self.pending and len(self.tables) == ntables:
+            # static images may pull instances (Function constants), tables and other statics
+            for sid in [s for s in self.statics if s not in self.static_images]:
+                self.static_images[sid] = self.static_image(self.statics[sid][1])
+            if (not self.pending and len(self.tables) == ntables
+                    and all(s in self.static_images for s in self.statics)):
                 break
         for sc, n in sorted(self.syscall_stubs.items()):
             out.append('static void rt_sys_%s(rv_t* d%s) { rt_scalar(d, (uint64_t)-38); } /* ENOSYS: not on Win32 yet */'
                        % (sc, ''.join(', const rv_t* a%d' % i for i in range(n))))
         out.append('')
         # statics last: lowering the bodies above may have pulled library statics in
+        relocations = []
         for sid, (name, d) in self.statics.items():
-            # writable statics (d[5]) live in writable memory; the rest stay const. C zeroes
-            # what an initializer leaves out, so trailing zero bytes are not spelled.
-            data, align = self.static_image(d)
+            # writable statics (d[5]) live in writable memory, and so do statics holding
+            # addresses (patched at startup); the rest stay const. C zeroes what an
+            # initializer leaves out, so trailing zero bytes are not spelled.
+            data, align, relocs = self.static_images[sid]
+            writable = d[5] or relocs
             size, used = max(len(data), 1), len(data.rstrip(b'\0'))
-            init = ' = {%s}' % ', '.join(str(b) for b in data[:used]) if used else (' = {0}' if not d[5] else '')
+            init = ' = {%s}' % ', '.join(str(b) for b in data[:used]) if used else (' = {0}' if not writable else '')
             out.append('static %s__declspec(align(%d)) uint8_t st_%x[%d]%s; /* %s%s */'
-                       % ('' if d[5] else 'const ', max(align, 1), sid, size, init, name, ', writable' if d[5] else ''))
+                       % ('' if writable else 'const ', max(align, 1), sid, size, init, name,
+                          ', writable' if d[5] else ', addresses patched at startup' if relocs else ''))
+            relocations += [(sid, off, expr) for off, expr in relocs]
         for tid, (name, size, align) in sorted(self.thread_locals.items()):
             out.append('static __declspec(align(%d)) uint8_t tl_%x[%d]; /* thread local %s, zeroed */'
                        % (max(align, 1), tid, max(size, 1), name))
@@ -1099,8 +1143,14 @@ class Gen:
             out.append('static uint64_t dsz_%d(uint64_t table) { switch (table) { %s default: rt_panic("no %s for this table"); } return 0; } /* in %s */'
                        % (n, body, 'alignment' if site['align'] else 'size', self.funcs[site['key'][0]][0] if site['key'] else '?'))
         out.append('')
+        # the addresses statics hold (Constant::Static/Function/Table), written before main runs
+        out.append('static void rt_relocate_statics(void) {')
+        for sid, off, expr in relocations:
+            out.append('    { uint64_t v = %s; memcpy(st_%x + %d, &v, 8); }' % (expr, sid, off))
+        out.append('}')
+        out.append('')
         out.extend(bodies)
-        out.append('void rattle_user_main(void) { rv_t r; memset(&r, 0, sizeof r); %s(&r); rt_finish(&r); }' % main_name)
+        out.append('void rattle_user_main(void) { rv_t r; memset(&r, 0, sizeof r); rt_relocate_statics(); %s(&r); rt_finish(&r); }' % main_name)
         return '\n'.join(out) + '\n'
 
 def rt_size(cls):

@@ -288,6 +288,26 @@ static void rt_not(rv_t* d, uint32_t bits, int is_bool, const rv_t* a) {
     uint64_t x = rt_get_bits(a);
     rt_scalar(d, is_bool ? (x ? 0 : 1) : (~x & rt_mask(bits)));
 }
+/* integer unary ops other than Not, per upstream interpreter int_unary: Neg is exact (overflow,
+   i.e. -MIN or the negation of a nonzero unsigned, panics like a Strict binary op); the rest are
+   the operand's type, wrapped: bit counts (capped at the width), byte swap and bit reversal. */
+enum { OPU_NEG, OPU_CLZ, OPU_CTZ, OPU_POPCNT, OPU_BSWAP, OPU_BITREV };
+static void rt_unary_int(rv_t* d, int op, uint32_t bits, int is_signed, const rv_t* a) {
+    uint64_t m = rt_mask(bits), x = rt_get_bits(a) & m, r = 0;
+    uint32_t i;
+    switch (op) {
+    case OPU_NEG:
+        if (is_signed ? x == (1ULL << (bits - 1)) : x != 0) rt_panic("neg overflow");
+        r = (0 - x) & m; break;
+    case OPU_CLZ: for (i = bits; i > 0 && !((x >> (i - 1)) & 1); i--) r++; break;
+    case OPU_CTZ: for (i = 0; i < bits && !((x >> i) & 1); i++) r++; break;
+    case OPU_POPCNT: for (i = 0; i < bits; i++) r += (x >> i) & 1; break;
+    case OPU_BSWAP: for (i = 0; i < bits / 8; i++) r |= ((x >> (8 * i)) & 0xff) << (bits - 8 - 8 * i); break;
+    case OPU_BITREV: for (i = 0; i < bits; i++) r |= ((x >> i) & 1) << (bits - 1 - i); break;
+    default: rt_panic("unary op");
+    }
+    rt_scalar(d, r & m);
+}
 static void rt_cast(rv_t* d, uint32_t from_bits, int from_signed, uint32_t to_bits, const rv_t* a) {
     uint64_t x = rt_get_bits(a);
     if (from_signed) x = (uint64_t)rt_sext(x, from_bits);

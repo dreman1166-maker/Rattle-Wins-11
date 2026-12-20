@@ -65,6 +65,8 @@ BINOPS = {'Add': 'OP_ADD', 'Sub': 'OP_SUB', 'Mul': 'OP_MUL', 'Div': 'OP_DIV', 'R
           'BitAnd': 'OP_AND', 'BitOr': 'OP_OR', 'BitXor': 'OP_XOR', 'Shl': 'OP_SHL', 'Shr': 'OP_SHR',
           'Eq': 'OP_EQ', 'Ne': 'OP_NE', 'Lt': 'OP_LT', 'Le': 'OP_LE', 'Gt': 'OP_GT', 'Ge': 'OP_GE',
           'Min': 'OP_MIN', 'Max': 'OP_MAX'}
+UNOPS_INT = {'Neg': 'OPU_NEG', 'LeadingZeros': 'OPU_CLZ', 'TrailingZeros': 'OPU_CTZ',
+             'CountOnes': 'OPU_POPCNT', 'SwapBytes': 'OPU_BSWAP', 'ReverseBits': 'OPU_BITREV'}
 
 SHIMS = {
     'std::rt::enter_main': ('rt_call_enter_main', 1),
@@ -589,9 +591,13 @@ class Gen:
             opname = op if isinstance(op, str) else op[0]
             cls, bits, signed = ty_info(rv[2], gterms)
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
-            if opname != 'Not':
-                raise Unsupported('unary op %s' % opname)
-            self.emit('rt_not(&l%d, %d, %d, %s);' % (dst, bits or 64, 1 if cls == 'b' else 0, a), ind)
+            if opname == 'Not':
+                self.emit('rt_not(&l%d, %d, %d, %s);' % (dst, bits or 64, 1 if cls == 'b' else 0, a), ind)
+            elif opname in UNOPS_INT and cls in ('1', '2', '4', '8'):
+                # integers only; float Neg/IsNan/Sqrt and Abs/ToWhole stay refused
+                self.emit('rt_unary_int(&l%d, %s, %d, %d, %s);' % (dst, UNOPS_INT[opname], bits or 64, 1 if signed else 0, a), ind)
+            else:
+                raise Unsupported('unary op %s on %r' % (opname, rv[2]))
         elif k in ('Cast', 'TruncatingCast'):
             f = ty_info(rv[1], gterms); t = ty_info(rv[2], gterms)
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)

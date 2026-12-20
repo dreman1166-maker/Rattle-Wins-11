@@ -82,7 +82,8 @@ SHIMS = {
     'std::process::impl-ExitCode::to_u8': ('rt_call_exitcode_to_u8', 2),
 }
 
-RUNTIME_SYSCALLS = {'report', 'exit_group', 'write'}  # implemented on Win32 in rattle_win_rt.h
+RUNTIME_SYSCALLS = {'report', 'exit_group', 'write',  # implemented on Win32 in rattle_win_rt.h
+                    'openat', 'read', 'close', 'fstat', 'unlinkat'}
 RT_VAL_BYTES = 128  # must match rattle_win_rt.h: larger aggregates are held by reference
 
 class Gen:

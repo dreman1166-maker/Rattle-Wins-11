@@ -15,6 +15,17 @@ __declspec(dllimport) void __stdcall ExitProcess(unsigned int code);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
 __declspec(dllimport) void* __stdcall VirtualAlloc(void* addr, uint64_t size, DWORD type, DWORD protect);
 __declspec(dllimport) BOOL __stdcall VirtualFree(void* addr, uint64_t size, DWORD type);
+__declspec(dllimport) HANDLE __stdcall CreateFileW(const uint16_t* name, DWORD access, DWORD share, void* security,
+                                                   DWORD disposition, DWORD flags, HANDLE templ);
+__declspec(dllimport) BOOL __stdcall ReadFile(HANDLE h, void* buf, DWORD n, DWORD* read, void* overlapped);
+__declspec(dllimport) BOOL __stdcall CloseHandle(HANDLE h);
+__declspec(dllimport) BOOL __stdcall DeleteFileW(const uint16_t* name);
+__declspec(dllimport) BOOL __stdcall RemoveDirectoryW(const uint16_t* name);
+__declspec(dllimport) DWORD __stdcall GetFileAttributesW(const uint16_t* name);
+__declspec(dllimport) DWORD __stdcall GetFileType(HANDLE h);
+__declspec(dllimport) BOOL __stdcall GetFileInformationByHandle(HANDLE h, void* info);
+__declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned int codepage, DWORD flags, const char* s, int n,
+                                                        uint16_t* w, int wn);
 
 #define RT_STD_OUTPUT ((DWORD)-11)
 #define RT_STD_ERROR  ((DWORD)-12)
@@ -748,19 +759,176 @@ static void rt_remap_pages(rv_t* d, const rv_t* p, const rv_t* size, const rv_t*
     rt_scalar(d, a); d->addr = a;
 }
 
-/* write(fd: u32, bytes: *const u8, size: usize) -> isize, as std::os::linux declares it. Fds 1
-   and 2 are the process's standard output and error: one WriteFile, returning the bytes written
-   (std's write_all loops on a short write), -EIO (-5) if it fails. Other fds are not open on
-   Win32 yet (no file table before the fs slice): -EBADF (-9). */
-static void rt_sys_write(rv_t* d, const rv_t* fd, const rv_t* bytes, const rv_t* size) {
-    uint64_t f = rt_get_bits(fd) & 0xffffffffULL, n = rt_get_bits(size);
-    DWORD done = 0;
-    if (f != 1 && f != 2) { rt_scalar(d, (uint64_t)-9); return; }
+/* ---- Linux file system calls on Win32 (std::os::linux signatures). A file descriptor is an
+   index into rt_fds: 0, 1 and 2 are the standard handles, and openat takes the lowest free slot
+   from 3, as Linux does. Results are counts or 0, or -errno, with GetLastError mapped to the
+   Linux errno std decodes into an io::ErrorKind. */
+#define RT_MAX_FDS 256
+#define RT_INVALID_HANDLE ((HANDLE)(intptr_t)-1)
+static HANDLE rt_fds[RT_MAX_FDS];
+static uint64_t rt_errno_of(DWORD e) {
+    switch (e) {
+    case 2: case 3: case 123: case 161: return 2;   /* FILE/PATH_NOT_FOUND, INVALID_NAME, BAD_PATHNAME: ENOENT */
+    case 5: case 32: case 33: return 13;            /* ACCESS_DENIED, SHARING/LOCK_VIOLATION: EACCES */
+    case 6: return 9;                               /* INVALID_HANDLE: EBADF */
+    case 8: case 14: return 12;                     /* NOT_ENOUGH_MEMORY, OUTOFMEMORY: ENOMEM */
+    case 80: case 183: return 17;                   /* FILE_EXISTS, ALREADY_EXISTS: EEXIST */
+    case 112: return 28;                            /* DISK_FULL: ENOSPC */
+    case 145: return 39;                            /* DIR_NOT_EMPTY: ENOTEMPTY */
+    case 206: return 36;                            /* FILENAME_EXCED_RANGE: ENAMETOOLONG */
+    case 267: return 20;                            /* DIRECTORY (not a directory): ENOTDIR */
+    default: return 5;                              /* EIO */
+    }
+}
+static void rt_fail(rv_t* d, uint64_t errno_) { rt_scalar(d, (uint64_t)0 - errno_); }
+/* the handle of an open fd, or 0 */
+static HANDLE rt_fd_handle(uint64_t fd) {
+    if (fd > 2) return fd < RT_MAX_FDS ? rt_fds[fd] : 0;
+    return GetStdHandle(fd == 0 ? (DWORD)-10 : fd == 1 ? RT_STD_OUTPUT : RT_STD_ERROR);
+}
+/* a UTF-8 path of `n` bytes (up to a NUL) as a NUL-terminated UTF-16 path; 0 with *err set */
+static uint16_t rt_wpath[32768];
+static const uint16_t* rt_path(const rv_t* p, const rv_t* size, uint64_t* err) {
+    const char* s = (const char*)(uintptr_t)rt_ptr(p);
+    uint64_t n = rt_get_bits(size), i;
+    int w;
+    for (i = 0; i < n && s[i]; i++) {}
+    n = i;
+    if (n == 0) { *err = 2; return 0; }
+    if (n > 32767) { *err = 36; return 0; }
+    w = MultiByteToWideChar(65001 /* CP_UTF8 */, 8 /* MB_ERR_INVALID_CHARS */, s, (int)n, rt_wpath, 32767);
+    if (w <= 0) { *err = 22; return 0; }                /* not UTF-8: EINVAL */
+    rt_wpath[w] = 0;
+    return rt_wpath;
+}
+/* a dirfd other than AT_FDCWD (-100) only works for absolute paths: Win32 has no openat */
+static int rt_dirfd_ok(const rv_t* dirfd, const uint16_t* path) {
+    int absolute = path[0] == '/' || path[0] == '\\' || (path[0] && path[1] == ':');
+    return (uint32_t)rt_get_bits(dirfd) == (uint32_t)-100 || absolute;
+}
+
+/* openat(dirfd, path, flags, mode, path_size) -> fd. Linux flags: access O_RDONLY 0 / O_WRONLY 1 /
+   O_RDWR 2, O_CREAT 0o100, O_EXCL 0o200, O_TRUNC 0o1000, O_APPEND 0o2000, O_DIRECTORY 0o200000;
+   O_CLOEXEC and the rest have no Win32 meaning here. Files are shared for read, write and delete,
+   so an open file can be unlinked as on Linux. mode (permission bits) has no Win32 counterpart. */
+static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* flags, const rv_t* mode, const rv_t* size) {
+    uint64_t err = 0, fd;
+    uint32_t f = (uint32_t)rt_get_bits(flags), acc = f & 3;
+    DWORD access, disposition, attrs = 0x80 /* NORMAL */;
+    HANDLE h;
+    const uint16_t* w = rt_path(path, size, &err);
+    (void)mode;
+    if (!w) { rt_fail(d, err); return; }
+    if (!rt_dirfd_ok(dirfd, w)) { rt_fail(d, 38); return; }
+    for (fd = 3; fd < RT_MAX_FDS && rt_fds[fd]; fd++) {}
+    if (fd == RT_MAX_FDS) { rt_fail(d, 24); return; }           /* EMFILE */
+    access = acc == 0 ? 0x80000000UL : acc == 1 ? 0x40000000UL : 0xC0000000UL;   /* GENERIC_READ/WRITE */
+    if ((f & 02000) && acc != 0)                                  /* O_APPEND: FILE_APPEND_DATA | SYNCHRONIZE */
+        access = (acc == 2 ? 0x80000000UL : 0) | 0x0004UL | 0x00100000UL;
+    if ((f & 0100) && (f & 0200)) disposition = 1;                /* CREATE_NEW */
+    else if ((f & 0100) && (f & 01000)) disposition = 2;          /* CREATE_ALWAYS */
+    else if (f & 0100) disposition = 4;                           /* OPEN_ALWAYS */
+    else if (f & 01000) disposition = 5;                          /* TRUNCATE_EXISTING */
+    else disposition = 3;                                         /* OPEN_EXISTING */
+    if (f & 0200000) attrs |= 0x02000000UL;                       /* O_DIRECTORY: BACKUP_SEMANTICS */
+    h = CreateFileW(w, access, 7 /* SHARE_READ|WRITE|DELETE */, 0, disposition, attrs, 0);
+    if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    rt_fds[fd] = h;
+    rt_scalar(d, fd);
+}
+/* read(fd, buffer, size) -> bytes read, 0 at the end (a broken pipe is an end too) */
+static void rt_sys_read(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* size) {
+    HANDLE h = rt_fd_handle(rt_get_bits(fd) & 0xffffffffULL);
+    uint64_t n = rt_get_bits(size);
+    DWORD got = 0;
+    if (!h) { rt_fail(d, 9); return; }
     if (n > 0x7fffffffULL) n = 0x7fffffffULL;
-    if (n && !WriteFile(GetStdHandle(f == 1 ? RT_STD_OUTPUT : RT_STD_ERROR), (const void*)(uintptr_t)rt_ptr(bytes), (DWORD)n, &done, 0)) {
-        rt_scalar(d, (uint64_t)-5); return;
+    if (n && !ReadFile(h, (void*)(uintptr_t)rt_ptr(buf), (DWORD)n, &got, 0)) {
+        DWORD e = GetLastError();
+        if (e == 109 /* BROKEN_PIPE */ || e == 38 /* HANDLE_EOF */) got = 0;
+        else { rt_fail(d, rt_errno_of(e)); return; }
+    }
+    rt_scalar(d, got);
+}
+/* write(fd, bytes, size) -> bytes written: one WriteFile (std's write_all loops on short writes) */
+static void rt_sys_write(rv_t* d, const rv_t* fd, const rv_t* bytes, const rv_t* size) {
+    HANDLE h = rt_fd_handle(rt_get_bits(fd) & 0xffffffffULL);
+    uint64_t n = rt_get_bits(size);
+    DWORD done = 0;
+    if (!h) { rt_fail(d, 9); return; }
+    if (n > 0x7fffffffULL) n = 0x7fffffffULL;
+    if (n && !WriteFile(h, (const void*)(uintptr_t)rt_ptr(bytes), (DWORD)n, &done, 0)) {
+        rt_fail(d, rt_errno_of(GetLastError())); return;
     }
     rt_scalar(d, (uint64_t)done);
+}
+/* close(fd) -> 0. The standard fds stay open (their handles belong to the process). */
+static void rt_sys_close(rv_t* d, const rv_t* fd) {
+    uint64_t f = rt_get_bits(fd) & 0xffffffffULL;
+    if (f <= 2) { rt_scalar(d, 0); return; }
+    if (f >= RT_MAX_FDS || !rt_fds[f]) { rt_fail(d, 9); return; }
+    CloseHandle(rt_fds[f]);
+    rt_fds[f] = 0;
+    rt_scalar(d, 0);
+}
+/* fstat(fd, status) -> 0, filling Linux x86-64's 144-byte struct stat: dev @0, ino @8, nlink @16,
+   mode @24, uid @28, gid @32, rdev @40, size @48, blksize @56, blocks @64, then atime, mtime and
+   ctime as (seconds, nanoseconds) pairs @72, @88, @104. A character device or pipe gets only its
+   type in mode. */
+static void rt_put64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
+static void rt_put_time(uint8_t* p, DWORD lo, DWORD hi) {
+    uint64_t t = ((uint64_t)hi << 32) | lo, u = t >= 116444736000000000ULL ? t - 116444736000000000ULL : 0;
+    rt_put64(p, u / 10000000ULL);
+    rt_put64(p + 8, (u % 10000000ULL) * 100);
+}
+static void rt_sys_fstat(rv_t* d, const rv_t* fd, const rv_t* status) {
+    HANDLE h = rt_fd_handle(rt_get_bits(fd) & 0xffffffffULL);
+    uint8_t* st = (uint8_t*)(uintptr_t)rt_ptr(status);
+    DWORD info[13], type;   /* BY_HANDLE_FILE_INFORMATION: attrs, 3 FILETIMEs, serial, size hi/lo, links, index hi/lo */
+    uint32_t m;
+    uint64_t size;
+    if (!h) { rt_fail(d, 9); return; }
+    memset(st, 0, 144);
+    type = GetFileType(h);
+    if (type == 2 || type == 3) {                    /* FILE_TYPE_CHAR, FILE_TYPE_PIPE */
+        m = type == 2 ? 0020000 | 0620 : 0010000 | 0600;
+        memcpy(st + 24, &m, 4);
+        rt_put64(st + 16, 1); rt_put64(st + 56, 4096);
+        rt_scalar(d, 0);
+        return;
+    }
+    if (!GetFileInformationByHandle(h, info)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    size = ((uint64_t)info[8] << 32) | info[9];
+    m = (info[0] & 0x10) ? 0040000 | 0755 : 0100000 | ((info[0] & 0x1) ? 0444 : 0644);
+    rt_put64(st + 0, info[7]);
+    rt_put64(st + 8, ((uint64_t)info[11] << 32) | info[12]);
+    rt_put64(st + 16, info[10]);
+    memcpy(st + 24, &m, 4);
+    rt_put64(st + 48, size);
+    rt_put64(st + 56, 4096);
+    rt_put64(st + 64, (size + 511) / 512);
+    rt_put_time(st + 72, info[3], info[4]);          /* last access */
+    rt_put_time(st + 88, info[5], info[6]);          /* last write */
+    rt_put_time(st + 104, info[5], info[6]);         /* status change: Win32 keeps none; last write */
+    rt_scalar(d, 0);
+}
+/* unlinkat(dirfd, path, flags, path_size) -> 0. AT_REMOVEDIR (0x200) removes a directory;
+   otherwise a directory is EISDIR, as on Linux. */
+static void rt_sys_unlinkat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* flags, const rv_t* size) {
+    uint64_t err = 0;
+    const uint16_t* w = rt_path(path, size, &err);
+    DWORD a;
+    if (!w) { rt_fail(d, err); return; }
+    if (!rt_dirfd_ok(dirfd, w)) { rt_fail(d, 38); return; }
+    if (rt_get_bits(flags) & 0x200) {
+        if (!RemoveDirectoryW(w)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+        rt_scalar(d, 0);
+        return;
+    }
+    a = GetFileAttributesW(w);
+    if (a != 0xFFFFFFFFUL && (a & 0x10)) { rt_fail(d, 21); return; }   /* EISDIR */
+    if (!DeleteFileW(w)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    rt_scalar(d, 0);
 }
 /* exit_group(status: u8) */
 static void rt_sys_exit_group(rv_t* d, const rv_t* status) {

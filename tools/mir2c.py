@@ -810,6 +810,29 @@ class Gen:
                     self.emit('rt_atomic_store(&l%d, %s, %s, %d, \'%s\');' % (dst, argx[0], argx[1], size, cls), ind)
                 else:
                     self.emit('rt_cmpxchg(&l%d, %s, %s, %s, %d, \'%s\');' % (dst, argx[0], argx[1], argx[2], size, cls), ind)
+            elif intr[0] in ('MapPages', 'UnmapPages', 'RemapPages'):
+                # the heap's page source: MapPages(size) -> zeroed page-aligned pointer or null;
+                # UnmapPages(ptr, size) -> (); RemapPages(ptr, size, new_size) -> pointer or null
+                # (maps first, so a refusal changes nothing). VirtualAlloc/VirtualFree on Win32.
+                want = {'MapPages': 1, 'UnmapPages': 2, 'RemapPages': 3}[intr[0]]
+                if len(args) != want:
+                    raise Unsupported('intrinsic %r: %d operands' % (intr, len(args)))
+                argx = [self.operand_expr_setup(a, ltypes, gterms, ind, 8) for a in args]
+                self.emit('rt_%s(&l%d, %s);' % ({'MapPages': 'map_pages', 'UnmapPages': 'unmap_pages',
+                                                  'RemapPages': 'remap_pages'}[intr[0]], dst, ', '.join(argx)), ind)
+            elif intr[0] == 'Fetch':
+                # Fetch((op, mode), ordering, ty)(ptr, operand) -> the old value; stores op(old,
+                # operand). Integer classes; Add/Sub wrap (fetch_add "wraps on overflow").
+                (opname, mode), order, fty = intr[1], intr[2], intr[3]
+                cls, bits, _ = ty_info(fty, gterms)
+                size = {'1': 1, '2': 2, '4': 4, '8': 8}.get(cls)
+                fop = {'Add': 'OP_ADD', 'Sub': 'OP_SUB', 'BitAnd': 'OP_AND', 'BitOr': 'OP_OR', 'BitXor': 'OP_XOR'}.get(opname)
+                if (size is None or fop is None or order not in ('AcquireRelease', 'SeqCst') or len(args) != 2
+                        or (opname in ('Add', 'Sub') and mode != 'Wrapping') or ltypes[dst][0] != cls):
+                    raise Unsupported('intrinsic %r: %d operands into a %r local' % (intr, len(args), ltypes[dst][0]))
+                p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                v = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
+                self.emit('rt_fetch(&l%d, %s, %s, %s, %d);' % (dst, p, v, fop, size), ind)
             elif intr[0] == 'SpinLoop':
                 # a spin-wait hint: x64 PAUSE; returns ()
                 if args:

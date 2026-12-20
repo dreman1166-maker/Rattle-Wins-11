@@ -13,6 +13,8 @@ __declspec(dllimport) HANDLE __stdcall GetStdHandle(DWORD nStdHandle);
 __declspec(dllimport) BOOL __stdcall WriteFile(HANDLE h, const void* buf, DWORD n, DWORD* written, void* overlapped);
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int code);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
+__declspec(dllimport) void* __stdcall VirtualAlloc(void* addr, uint64_t size, DWORD type, DWORD protect);
+__declspec(dllimport) BOOL __stdcall VirtualFree(void* addr, uint64_t size, DWORD type);
 
 #define RT_STD_OUTPUT ((DWORD)-11)
 #define RT_STD_ERROR  ((DWORD)-12)
@@ -645,6 +647,38 @@ static void rt_cmpxchg(rv_t* d, const rv_t* p, const rv_t* e, const rv_t* n, uin
 }
 static void rt_spin_loop(rv_t* d) { _mm_pause(); memset(d, 0, sizeof *d); }
 
+/* Fetch(op, ordering, ty)(ptr, operand) -> the old value, having stored op(old, operand) wrapped
+   to the width: a compare-exchange loop (each exchange is a full barrier). op is OP_ADD, OP_SUB,
+   OP_AND, OP_OR or OP_XOR; integers of size 1, 2, 4 or 8. */
+static void rt_fetch(rv_t* d, const rv_t* p, const rv_t* v, int op, uint32_t size) {
+    uint64_t a = rt_atomic_addr(p, size), m = rt_mask(size * 8), x = rt_get_bits(v) & m, old, nv, seen;
+    for (;;) {
+        switch (size) {
+        case 1: old = *(volatile uint8_t*)(uintptr_t)a; break;
+        case 2: old = *(volatile uint16_t*)(uintptr_t)a; break;
+        case 4: old = *(volatile uint32_t*)(uintptr_t)a; break;
+        default: old = *(volatile uint64_t*)(uintptr_t)a; break;
+        }
+        switch (op) {
+        case OP_ADD: nv = old + x; break;
+        case OP_SUB: nv = old - x; break;
+        case OP_AND: nv = old & x; break;
+        case OP_OR: nv = old | x; break;
+        case OP_XOR: nv = old ^ x; break;
+        default: rt_panic("fetch op"); return;
+        }
+        nv &= m;
+        switch (size) {
+        case 1: seen = (uint8_t)_InterlockedCompareExchange8((char volatile*)(uintptr_t)a, (char)nv, (char)old); break;
+        case 2: seen = (uint16_t)_InterlockedCompareExchange16((short volatile*)(uintptr_t)a, (short)nv, (short)old); break;
+        case 4: seen = (uint32_t)_InterlockedCompareExchange((long volatile*)(uintptr_t)a, (long)nv, (long)old); break;
+        default: seen = (uint64_t)_InterlockedCompareExchange64((__int64 volatile*)(uintptr_t)a, (__int64)nv, (__int64)old); break;
+        }
+        if (seen == old) break;
+    }
+    rt_scalar(d, old);
+}
+
 /* transmute: the source's bytes (size_of(from) == size_of(to)) reread as the target class.
    A pointer source keeps its address in .addr, so it is spilled to 8 bytes first. */
 static void rt_transmute(rv_t* d, const rv_t* src, char scls, uint32_t size, char dcls) {
@@ -669,6 +703,43 @@ static void rt_sys_report(rv_t* d, const rv_t* start, const rv_t* size) {
     rt_write(RT_STD_ERROR, (const void*)(uintptr_t)rt_ptr(start), n);
     rt_scalar(d, n);
 }
+/* The heap's page intrinsics (upstream interpreter world.rt map_pages/unmap_pages/remap_pages).
+   VirtualAlloc returns zeroed memory aligned to 64 KiB, which is page aligned. VirtualFree can only
+   release a whole reservation, but the heap unmaps parts of a mapping (map_aligned trims slack),
+   so unmapping decommits the range: its memory and commit charge go back to the system and only
+   the address-space reservation stays. */
+#define RT_MEM_COMMIT 0x1000
+#define RT_MEM_RESERVE 0x2000
+#define RT_MEM_DECOMMIT 0x4000
+#define RT_PAGE_READWRITE 0x04
+static uint64_t rt_map(uint64_t size) {
+    return (uint64_t)(uintptr_t)VirtualAlloc(0, size ? size : 1, RT_MEM_RESERVE | RT_MEM_COMMIT, RT_PAGE_READWRITE);
+}
+static void rt_unmap(uint64_t a, uint64_t size) {
+    if (size && !VirtualFree((void*)(uintptr_t)a, size, RT_MEM_DECOMMIT)) rt_panic("unmap pages");
+}
+/* MapPages(size) -> a pointer to `size` zeroed bytes, or null */
+static void rt_map_pages(rv_t* d, const rv_t* size) {
+    uint64_t a = rt_map(rt_get_bits(size));
+    rt_scalar(d, a); d->addr = a;
+}
+/* UnmapPages(pointer, size) -> () */
+static void rt_unmap_pages(rv_t* d, const rv_t* p, const rv_t* size) {
+    rt_unmap(rt_ptr(p), rt_get_bits(size));
+    memset(d, 0, sizeof *d);
+}
+/* RemapPages(pointer, size, new_size) -> the moved pointer, or null with nothing changed: maps the
+   new block first, copies the bytes both sizes cover, then unmaps the old block */
+static void rt_remap_pages(rv_t* d, const rv_t* p, const rv_t* size, const rv_t* new_size) {
+    uint64_t old = rt_ptr(p), n = rt_get_bits(size), m = rt_get_bits(new_size);
+    uint64_t a = rt_map(m);
+    if (a) {
+        rt_memmove((uint8_t*)(uintptr_t)a, (const uint8_t*)(uintptr_t)old, n < m ? n : m);
+        rt_unmap(old, n);
+    }
+    rt_scalar(d, a); d->addr = a;
+}
+
 /* write(fd: u32, bytes: *const u8, size: usize) -> isize, as std::os::linux declares it. Fds 1
    and 2 are the process's standard output and error: one WriteFile, returning the bytes written
    (std's write_all loops on a short write), -EIO (-5) if it fails. Other fds are not open on

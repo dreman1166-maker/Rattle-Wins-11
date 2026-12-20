@@ -1,0 +1,36 @@
+// M2 generic instantiation: a generic struct, generic functions, trait methods resolved
+// statically through Known witnesses, and size_of of a generic instance.
+#![dialect(Rust)]
+
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+trait Score {
+    fn score(&self) -> u64;
+}
+
+impl Score for u32 {
+    fn score(&self) -> u64 { *self as u64 * 2 }
+}
+
+impl Score for u8 {
+    fn score(&self) -> u64 { *self as u64 + 1 }
+}
+
+fn total<T: Score>(p: &Pair<T>) -> u64 {
+    p.a.score() + p.b.score()
+}
+
+fn pick<T: Copy>(x: T, y: T, first: bool) -> T {
+    if first { x } else { y }
+}
+
+fn main() {
+    let p = Pair { a: 10u32, b: 5u32 };   // 20 + 10 = 30
+    let q = Pair { a: 3u8, b: 4u8 };      // 4 + 5 = 9
+    let n = total(&p) + total(&q) + pick(1u64, 2u64, false)
+        + std::mem::size_of::<Pair<u32>>() as u64;   // 30 + 9 + 2 + 8 = 49
+    std::process::exit(n as i32);
+}

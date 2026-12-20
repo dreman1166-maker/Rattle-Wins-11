@@ -1,0 +1,13 @@
+// M2: file syscalls (open/write/read/close/unlink) through std::fs.
+#![dialect(Rust)]
+
+use std::fs;
+
+fn main() {
+    let path = "rattle_m2_fs_test.txt";
+    fs::write(path, "round trip\n").unwrap();
+    let back = fs::read_to_string(path).unwrap();
+    fs::remove_file(path).unwrap();
+    print!("{}", back);
+    if back == "round trip\n" { std::process::exit(0); } else { std::process::exit(1); }
+}

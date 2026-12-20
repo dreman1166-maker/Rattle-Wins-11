@@ -1,0 +1,41 @@
+// M2: user structs with several fields, methods, an enum with payloads, match.
+// Exit code = 42 when field layout, method resolution and variant payloads are right.
+#![dialect(Rust)]
+
+struct Point {
+    x: u32,
+    y: u64,
+    tag: u8,
+}
+
+impl Point {
+    fn sum(&self) -> u64 {
+        self.x as u64 + self.y + self.tag as u64
+    }
+}
+
+enum Shape {
+    Dot,
+    Line(u64),
+    Rect { w: u32, h: u32 },
+}
+
+fn area(s: &Shape) -> u64 {
+    match s {
+        Shape::Dot => 0,
+        Shape::Line(n) => *n,
+        Shape::Rect { w, h } => (*w as u64) * (*h as u64),
+    }
+}
+
+fn main() {
+    let p = Point { x: 3, y: 4, tag: 5 };          // 12
+    let shapes = [Shape::Dot, Shape::Line(6), Shape::Rect { w: 4, h: 6 }]; // 0 + 6 + 24 = 30
+    let mut total = p.sum();
+    let mut i = 0;
+    while i < 3 {
+        total = total + area(&shapes[i]);
+        i = i + 1;
+    }
+    std::process::exit(total as i32);
+}

@@ -271,6 +271,23 @@ static void rt_panic(const char* what) { rt_puts("rattle-win: panic: "); rt_puts
 
 enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_MIN, OP_MAX };
 
+/* Whether x op y (op Add, Sub or Mul; operands masked to `bits`) is inexact in the type, with
+   r the wrapped result. Signed checks work on the bits alone: redoing the operation in int64_t
+   would itself wrap at 64 bits (and is undefined in C) and so never see an i64 overflow. */
+static int rt_inexact(int op, uint32_t bits, int is_signed, uint64_t x, uint64_t y, uint64_t r) {
+    uint64_t s = 1ULL << (bits - 1);
+    if (op == OP_ADD) return is_signed ? ((x ^ r) & (y ^ r) & s) != 0 : r < x;
+    if (op == OP_SUB) return is_signed ? ((x ^ y) & (x ^ r) & s) != 0 : x < y;
+    if (!x || !y) return 0;
+    if (!is_signed) return bits >= 64 ? r / x != y : (x * y) >> bits != 0;
+    {   /* signed Mul: |x| * |y| against the type's bound (MIN's magnitude, s, fits a uint64_t) */
+        int64_t sx = rt_sext(x, bits), sy = rt_sext(y, bits);
+        uint64_t ux = sx < 0 ? 0 - (uint64_t)sx : (uint64_t)sx, uy = sy < 0 ? 0 - (uint64_t)sy : (uint64_t)sy;
+        uint64_t limit = (sx < 0) != (sy < 0) ? s : s - 1;
+        return ux > limit / uy;
+    }
+}
+
 static void rt_binary(rv_t* d, int op, int mode_wrap, uint32_t bits, int is_signed, const rv_t* a, const rv_t* b) {
     uint64_t x = rt_get_bits(a) & rt_mask(bits), y = rt_get_bits(b) & rt_mask(bits), r = 0;
     uint64_t m = rt_mask(bits);
@@ -383,9 +400,8 @@ static void rt_overflowing(rv_t* d, int op, uint32_t bits, int is_signed, const 
     uint64_t x = rt_get_bits(a) & rt_mask(bits), y = rt_get_bits(b) & rt_mask(bits), r = 0, ov = 0;
     uint64_t m = rt_mask(bits);
     rv_t *fs[2], v, f;
-    if (op == OP_ADD) { r = (x + y) & m; ov = is_signed ? ((rt_sext(x,bits) + rt_sext(y,bits)) != rt_sext(r,bits)) : (r < x); }
-    else if (op == OP_SUB) { r = (x - y) & m; ov = is_signed ? ((rt_sext(x,bits) - rt_sext(y,bits)) != rt_sext(r,bits)) : (x < y); }
-    else { r = (x * y) & m; if (is_signed) { int64_t p = rt_sext(x,bits) * rt_sext(y,bits); ov = p != rt_sext(r,bits); } else ov = x && (r / x) != y; }
+    r = (op == OP_ADD ? x + y : op == OP_SUB ? x - y : x * y) & m;
+    ov = (uint64_t)rt_inexact(op, bits, is_signed, x, y, r);
     rt_scalar(&v, r);
     rt_scalar(&f, ov);
     fs[0] = &v; fs[1] = &f;

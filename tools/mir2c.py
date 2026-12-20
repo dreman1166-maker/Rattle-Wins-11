@@ -894,7 +894,17 @@ class Gen:
         elif k == 'Intrinsic':
             intr, args = rv[1], rv[2]
             if intr[0] == 'Wide' and intr[1] in ('OverflowingAdd', 'OverflowingSub', 'OverflowingMul'):
-                cls, bits, signed = ty_info(intr[2], gterms)
+                # the intrinsic's type is its result, the (value, overflowed) pair: the width and
+                # sign come from the operands' integer type, not from that aggregate
+                op0 = args[0]
+                if op0[0] == 'Copy':
+                    cls, bits, signed = ltypes[op0[1]]
+                elif op0[0] == 'Const':
+                    cls, bits, signed = ty_info(op0[1], gterms)
+                else:
+                    raise Unsupported('intrinsic %r operand %r' % (intr, op0))
+                if cls not in ('1', '2', '4', '8'):
+                    raise Unsupported('intrinsic %r on %r' % (intr, (cls, bits, signed)))
                 a = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
                 b = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
                 opn = {'OverflowingAdd': 'OP_ADD', 'OverflowingSub': 'OP_SUB', 'OverflowingMul': 'OP_MUL'}[intr[1]]

@@ -1,0 +1,21 @@
+// M2 targeted regression: unsigned saturating arithmetic. core's u8..u64 saturating_add/sub/mul
+// call intrinsics::saturating_*, which lower to BinaryOp::Add/Sub/Mul(Mode::Saturating); upstream
+// clamps the exact result to the type (interpreter int_result). mir2c passed only Wrapping vs
+// not-Wrapping to rt_binary, so Saturating ran as Strict and an overflow panicked. Operands pass
+// through a function so none is a constant. Each case sets one bit of the exit code.
+#![dialect(Rust)]
+
+fn v8(x: u8) -> u8 { x }
+fn v32(x: u32) -> u32 { x }
+fn v64(x: u64) -> u64 { x }
+
+fn main() {
+    let mut r = 0;
+    if v8(250).saturating_add(v8(10)) == 255 { r |= 1; }
+    if v8(3).saturating_sub(v8(5)) == 0 { r |= 2; }
+    if v32(u32::MAX).saturating_mul(v32(2)) == u32::MAX { r |= 4; }
+    if v64(u64::MAX - 1).saturating_add(v64(5)) == u64::MAX { r |= 8; }
+    if v8(7).saturating_add(v8(8)) == 15 && v32(9).saturating_sub(v32(4)) == 5 { r |= 16; }
+    // all five hold: 31
+    std::process::exit(r);
+}

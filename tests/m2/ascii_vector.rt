@@ -1,0 +1,24 @@
+// M2 targeted regression: [u8]::is_ascii, whose library body uses MIR Statement::Vector (SIMD
+// over chunks, then a scalar tail). println_fmt and vec_string reach Vector bodies too. Each case
+// sets its own bit, so a wrong answer for any chunk/tail position changes the exit code.
+#![dialect(Rust)]
+
+fn bit(b: bool, v: i32) -> i32 { if b { v } else { 0 } }
+
+fn main() {
+    let all = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!?";   // 64 ASCII
+    let early = b"abcde\x80ghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!?"; // non-ASCII in the first chunk
+    let late = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!\xc3";  // non-ASCII last byte
+    let mid = b"abcdefghijklmnopqrstuvwxyz0123456789\xffBCDEFGHIJKLMNOPQRSTUVWXYZ!?";  // non-ASCII mid-slice
+    let short = b"ok!";
+    let tail = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!?xyz\x7f\x7e"; // 69, all ASCII
+    let r = bit(all.is_ascii(), 1)
+        + bit(early.is_ascii(), 2)
+        + bit(late.is_ascii(), 4)
+        + bit(mid.is_ascii(), 8)
+        + bit(short.is_ascii(), 16)
+        + bit(b"".is_ascii(), 32)
+        + bit(tail.is_ascii(), 64);
+    // 1 + 16 + 32 + 64 = 113
+    std::process::exit(r);
+}

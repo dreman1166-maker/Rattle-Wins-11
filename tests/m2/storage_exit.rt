@@ -1,0 +1,58 @@
+// M2 targeted regression: WithStorage memory must be released however its body is left
+// (upstream frees the block on fall-through, on an Exit through it and on a Return). Each path
+// below takes the address of a 128-byte local (so it lives in WithStorage storage) and leaves
+// that scope by continue, break or an early return, 600,000 times. Storage that is not
+// released on those paths outgrows any fixed arena.
+#![dialect(Rust)]
+
+const N: u64 = 600_000;
+
+fn path_continue() -> u64 {
+    let mut s = 0u64;
+    let mut i = 0u64;
+    while i < N {
+        i += 1;
+        let a = [i; 16];
+        let p = &a;
+        if i % 1000 != 0 { continue; }          // leaves a's storage: restarts the loop
+        s += p[3];
+    }
+    s                                           // 1000 * (1 + .. + 600) = 180,300,000
+}
+
+fn early(i: u64) -> u64 {
+    let a = [i; 16];
+    let p = &a;
+    if i % 1000 != 0 { return p[1] & 1; }       // leaves a's storage: returns
+    p[2] + 7
+}
+
+fn path_return() -> u64 {
+    let mut s = 0u64;
+    let mut i = 0u64;
+    while i < N {
+        i += 1;
+        s += early(i);
+    }
+    s                                           // 300,000 odd + 180,300,000 + 600 * 7 = 180,604,200
+}
+
+fn path_break() -> u64 {
+    let mut s = 0u64;
+    let mut i = 0u64;
+    while i < N {
+        i += 1;
+        loop {
+            let a = [i; 16];
+            let p = &a;
+            if p[5] % 3 == 0 { s += 1; }
+            break;                              // leaves a's storage: leaves the loop
+        }
+    }
+    s                                           // 200,000
+}
+
+fn main() {
+    let t = path_continue() + path_return() + path_break();   // 361,104,200
+    std::process::exit((t % 251) as i32);
+}

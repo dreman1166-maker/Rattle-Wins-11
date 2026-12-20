@@ -275,6 +275,14 @@ class Gen:
             self.emit('%s.addr += %dULL;' % (nm, off), ind)
         return nm, L
 
+    def release_storage(self, scopes, ind):
+        """Free the WithStorage blocks among `scopes` (a slice of the scope stack, outermost
+        first) on a jump out of them: restore the outermost one's saved arena mark."""
+        for e in scopes:
+            if e[0] == 'storage':
+                self.emit('rt_with_storage_end(save_%d);' % e[1], ind)
+                return
+
     def body(self, stmts, ctx, ind):
         for s in stmts:
             self.stmt(s, ctx, ind)
@@ -383,22 +391,33 @@ class Gen:
             # or by the wrong loop.
             n = s[1]
             depth = ctx['depth']
-            if n >= len(depth):
+            # the scope stack also holds WithStorage entries; Exit counts only Block/Loop
+            scopes = [i for i, e in enumerate(depth) if e[0] != 'storage']
+            if n >= len(scopes):
                 raise Unsupported('exit %d beyond nesting' % n)
-            kind, lab = depth[len(depth) - 1 - n]
+            t = scopes[len(scopes) - 1 - n]
+            kind, lab = depth[t]
+            # leaving the target's body frees every WithStorage block opened inside it; the
+            # arena is LIFO, so restoring the outermost one's saved mark frees them all
+            self.release_storage(depth[t + 1:], ind)
             if kind == 'loop':
                 self.emit('goto head_%d_%d;' % (ctx['id'], lab), ind)
             else:
                 self.emit('goto blk_%d_%d;' % (ctx['id'], lab), ind)
         elif k == 'Return':
             v = self.operand_expr_setup(s[1], ltypes, gterms, ind, 6)
-            self.emit('rt_copy(ret, %s); return;' % v, ind)
+            self.emit('rt_copy(ret, %s);' % v, ind)
+            # a Return leaves every WithStorage body of this function: free them (after the copy)
+            self.release_storage(ctx['depth'], ind)
+            self.emit('return;', ind)
         elif k == 'WithStorage':
             local, ty, inner = s[1], s[2], s[3]
             L = self.layout(ty, gterms)
             self.emit('{ uint64_t save_%d;' % local, ind)
             self.emit('rt_with_storage_begin(&l%d, %d, %d, &save_%d);' % (local, max(L.size, 1), max(L.align, 1), local), ind + 1)
+            ctx['depth'].append(('storage', local))
             self.body(inner, ctx, ind + 1)
+            ctx['depth'].pop()
             self.emit('rt_with_storage_end(save_%d);' % local, ind + 1)
             self.emit('}', ind)
         elif k == 'Unreachable':

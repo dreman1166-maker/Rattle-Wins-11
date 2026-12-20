@@ -1,0 +1,23 @@
+// M2 targeted regression: File::metadata (fstat) on a file opened write-only with O_APPEND.
+// openat mapped O_WRONLY|O_APPEND to FILE_APPEND_DATA|SYNCHRONIZE alone, without
+// FILE_READ_ATTRIBUTES, which GetFileInformationByHandle needs. Also checks that the append
+// landed after the existing bytes. No println!.
+#![dialect(Rust)]
+use std::fs;
+use std::io::Write;
+
+fn main() {
+    let path = "rattle_m2_fs_append.txt";
+    fs::write(path, "abc").unwrap();
+    let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
+    f.write_all(b"defg").unwrap();
+    let a = match f.metadata() {
+        Ok(m) => if m.len() == 7 { 40 } else { 1 },
+        Err(_) => 2,
+    };
+    drop(f);
+    let back = fs::read(path).unwrap();
+    let b = if back.len() == 7 && back[0] == b'a' && back[6] == b'g' { 30 } else { 3 };
+    fs::remove_file(path).unwrap();
+    std::process::exit(a + b);                            // 40 + 30 = 70
+}

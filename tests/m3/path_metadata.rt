@@ -1,0 +1,26 @@
+// M3 targeted regression (syscall coverage): std::fs::metadata on a path. std tries statx, and on
+// ENOSYS falls back to newfstatat (library/third_party/rust/std/src/fs/metadata.rt); neither was
+// implemented on Win32, so every path metadata failed. Checks a file's length and kind, a missing
+// path's ErrorKind, and a directory. No println!.
+#![dialect(Rust)]
+use std::fs;
+use std::io::ErrorKind;
+
+fn main() {
+    let path = "rattle_m3_path_meta.txt";
+    fs::write(path, "hello").unwrap();
+    let a = match fs::metadata(path) {
+        Ok(m) => if m.len() == 5 && m.is_file() { 40 } else { 1 },
+        Err(_) => 2,
+    };
+    let b = match fs::metadata("rattle_m3_path_meta_missing.txt") {
+        Err(e) => if e.kind() == ErrorKind::NotFound { 20 } else { 3 },
+        Ok(_) => 4,
+    };
+    let c = match fs::metadata(".") {
+        Ok(m) => if m.is_dir() { 10 } else { 5 },
+        Err(_) => 6,
+    };
+    fs::remove_file(path).unwrap();
+    std::process::exit(a + b + c);                        // 40 + 20 + 10 = 70
+}

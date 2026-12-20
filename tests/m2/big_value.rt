@@ -1,0 +1,40 @@
+// M2 targeted regression: values larger than the runtime's 128-byte inline buffer keep value
+// semantics. A loaded value is a snapshot: a later store to its source must not change it, and
+// a value returned out of a function must outlive the callee's WithStorage storage, which is
+// freed on return and reused by the next call.
+#![dialect(Rust)]
+
+// spelled out: a static initialized with an array repeat is a separate gap
+static S: [u8; 200] = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7];
+
+fn make(k: usize, v: u8) -> [u8; 200] {
+    let mut a = S;
+    a[k] = v;
+    a
+}
+
+fn clobber(k: usize) -> u8 {
+    let mut c = S;
+    c[k] = 99;
+    c[k]
+}
+
+fn pick(p: [u8; 200], q: [u8; 200]) -> i32 {
+    p[3] as i32 + q[4] as i32
+}
+
+fn main() {
+    // the first argument is a returned value still held while the second make() runs and
+    // reuses the storage the first one was returned out of
+    let both = pick(make(3, 50), make(4, 60));  // 50 + 60 = 110
+    let x = make(3, 50);
+    let y = make(4, 60);                        // reuses the storage make() freed for x
+    let z = clobber(3);                         // and again
+    let mut a = S;
+    let b = a;                                  // a snapshot of a
+    a[0] = 1;                                   // must not change b
+    let r = x[3] as i32 + x[4] as i32 + y[3] as i32 + y[4] as i32 + (z as i32 - 90)
+        + b[0] as i32 + a[0] as i32;
+    // 50 + 7 + 7 + 60 + 9 + 7 + 1 = 141; plus (110 - 100) = 151
+    std::process::exit(r + (both - 100));
+}

@@ -688,6 +688,24 @@ static void rt_repeat(rv_t* d, const rv_t* v, uint32_t esize, uint64_t count, ch
     d->nfields = 1; d->foff[0] = 0; d->fsize[0] = (uint16_t)(esize * count);
 }
 
+/* Repeat into an array larger than an inline value: written into the destination local's own
+   buffer. The element may itself be a big value held by reference into that buffer, so it is
+   moved into slot 0 first and the other slots copy slot 0. */
+static void rt_repeat_big(rv_t* d, const rv_t* v, uint32_t esize, uint64_t count, char cls, void* buf) {
+    uint64_t i;
+    uint8_t one[8];
+    uint8_t* out = (uint8_t*)buf;
+    const uint8_t* src = v->b;
+    if (cls == 'A') src = rt_bytes(v);
+    else if (cls == 'p') { uint64_t a = v->addr ? v->addr : rt_get_bits(v); memcpy(one, &a, 8); src = one; }
+    if (count) {
+        rt_memmove(out, src, esize);
+        for (i = 1; i < count; i++) memcpy(out + i * esize, out, esize);
+    }
+    memset(d, 0, sizeof *d);
+    d->indirect = 1; d->addr = (uint64_t)(uintptr_t)buf;
+}
+
 static void rt_finish(const rv_t* v) { rt_main_result = rt_get_bits(v) & 0xff; }
 
 void rattle_user_main(void);

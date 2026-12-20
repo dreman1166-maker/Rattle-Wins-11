@@ -839,7 +839,13 @@ class Gen:
                     raise Unsupported('Repeat into non-array %r' % (L,))
                 v = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
                 cls = self.operand_cls(args[0], ltypes, gterms)
-                self.emit('rt_repeat(&l%d, %s, %d, %d, \'%s\');' % (dst, v, L.elem.size, L.count, cls), ind)
+                if L.size > RT_VAL_BYTES:
+                    # into the big local's own buffer (see own)
+                    if dst not in ctx['big']:
+                        raise Unsupported('Repeat of %d bytes into a local without a buffer' % L.size)
+                    self.emit('rt_repeat_big(&l%d, %s, %d, %d, \'%s\', lbuf%d);' % (dst, v, L.elem.size, L.count, cls, dst), ind)
+                else:
+                    self.emit('rt_repeat(&l%d, %s, %d, %d, \'%s\');' % (dst, v, L.elem.size, L.count, cls), ind)
             else:
                 raise Unsupported('intrinsic %r' % (intr,))
         elif k == 'Load':

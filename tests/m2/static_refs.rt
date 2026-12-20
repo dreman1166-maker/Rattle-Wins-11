@@ -1,0 +1,34 @@
+// M2 targeted regression: statics whose values hold addresses (fs_roundtrip's promoted statics
+// hold Constant::Static pointers into other statics): string slices into literal statics
+// (Constant::Static), function pointers (Constant::Function) and a trait object
+// (Constant::Table), each read at run time.
+#![dialect(Rust)]
+
+trait Shape {
+    fn area(&self) -> u32;
+}
+
+struct Square(u32);
+
+impl Shape for Square {
+    fn area(&self) -> u32 { self.0 * self.0 }
+}
+
+fn double(x: u32) -> u32 { x * 2 }
+fn bump(x: u32) -> u32 { x + 1 }
+
+static NAMES: [&str; 3] = ["ab", "cde", "fghij"];
+static OPS: [fn(u32) -> u32; 2] = [double, bump];
+static SHAPE: &(dyn Shape + Sync) = &Square(4);
+
+fn pick(i: usize) -> usize { i }
+
+fn main() {
+    let name = NAMES[pick(2)];                          // "fghij"
+    let lens = NAMES[0].len() + NAMES[1].len() + name.len();   // 2 + 3 + 5 = 10
+    let last = name.as_bytes()[4];                      // 'j' = 106
+    let op = OPS[pick(0)](20) + OPS[pick(1)](20);       // 40 + 21 = 61
+    let area = SHAPE.area();                            // 16
+    // 10 + 106 + 61 + 16 = 193
+    std::process::exit(lens as i32 + last as i32 + op as i32 + area as i32);
+}

@@ -79,6 +79,8 @@ SHIMS = {
     'std::process::impl-ExitCode::to_u8': ('rt_call_exitcode_to_u8', 2),
 }
 
+RUNTIME_SYSCALLS = {'report', 'exit_group'}  # implemented on Win32 in rattle_win_rt.h
+
 class Gen:
     def __init__(self, mir, names):
         header, depth, foreign, crates, pos, n = M.parse_mir(mir)
@@ -101,6 +103,7 @@ class Gen:
         self.pulled_by = {}   # instance key -> the instance whose body called it
         self.current = None   # instance being lowered
         self.inst = {}        # instance key (fid, concrete args) -> C function name
+        self.syscall_stubs = {}  # system call name -> operand count, for -ENOSYS stubs
         self.pending = []
         alld = list(decls) + LIB_DECLS
         self.lay = LAY.Layouts(LAY.collect_types(alld, M.declaration), LAY.collect_impls(alld, M.declaration))
@@ -252,6 +255,19 @@ class Gen:
                 ix = self.operand_expr_setup(pr[1], ltypes, gterms, ind, 7)
                 self.emit('rt_place_index(&%s, %s, %dULL);' % (nm, ix, L.elem.size), ind)
                 L = L.elem
+            elif pr[0] == 'Further':
+                # the place of the same type that is n further on: address += n * size(type),
+                # wrapping; n is U64 or I64 and the u64 multiply-add wraps the same for both
+                if off:
+                    self.emit('%s.addr += %dULL;' % (nm, off), ind)
+                    off = 0
+                n = self.operand_expr_setup(pr[1], ltypes, gterms, ind, 7)
+                self.emit('rt_place_index(&%s, %s, %dULL);' % (nm, n, L.size), ind)
+            elif pr[0] == 'Unaligned':
+                # address and type unchanged; later accesses need alignment 1. Every runtime
+                # place access (rt_load_sized/rt_store_sized/rt_load/rt_store) is a byte memcpy,
+                # so nothing to emit.
+                pass
             else:
                 raise Unsupported('projection %r' % (pr[0],))
         if off:
@@ -482,6 +498,34 @@ class Gen:
                 b = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
                 opn = {'OverflowingAdd': 'OP_ADD', 'OverflowingSub': 'OP_SUB', 'OverflowingMul': 'OP_MUL'}[intr[1]]
                 self.emit('rt_overflowing(&l%d, %s, %d, %d, %s, %s);' % (dst, opn, bits or 64, 1 if signed else 0, a, b), ind)
+            elif intr[0] == 'Addr':
+                # the address of a pointer, as a usize
+                p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                self.emit('rt_scalar(&l%d, rt_ptr(%s));' % (dst, p), ind)
+            elif intr[0] == 'WithAddr':
+                # with_addr(pointer, address): the pointer moved to that address
+                p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                a = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
+                self.emit('rt_scalar(&l%d, rt_get_bits(%s)); l%d.addr = rt_get_bits(%s); (void)%s;' % (dst, a, dst, a, p), ind)
+            elif intr[0] == 'SystemCall':
+                # a Linux system call std declares with #[system_call]; the runtime implements
+                # the ones in RUNTIME_SYSCALLS on Win32, every other name reached gets a stub
+                # that returns -ENOSYS (-38), which std treats as "not supported"
+                sc = intr[1]
+                if not sc.replace('_', '').isalnum():
+                    raise Unsupported('system call name %r' % sc)
+                argx = [self.operand_expr_setup(a, ltypes, gterms, ind, 8) for a in args]
+                if sc not in RUNTIME_SYSCALLS:
+                    self.syscall_stubs.setdefault(sc, len(args))
+                self.emit('rt_sys_%s(&l%d%s);' % (sc, dst, ''.join(', ' + a for a in argx)), ind)
+            elif intr[0] == 'Transmute':
+                # Transmute(from, to): the operand's bytes reread at `to`; the sizes must match
+                Lf, Lt = self.layout(intr[1], gterms), self.layout(intr[2], gterms)
+                if Lf.size != Lt.size:
+                    raise Unsupported('transmute %d bytes to %d' % (Lf.size, Lt.size))
+                v = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                scls = self.operand_cls(args[0], ltypes, gterms)
+                self.emit('rt_transmute(&l%d, %s, \'%s\', %d, \'%s\');' % (dst, v, scls, Lt.size, ltypes[dst][0]), ind)
             elif intr[0] == 'Repeat':
                 # an array of the given type with every element equal to the operand
                 L = self.layout(intr[1], gterms)
@@ -551,6 +595,10 @@ class Gen:
                     chain.append(self.funcs[cur[0]][0])
                 raise Unsupported('%s\n    in %s\n    pulled in by: %s' % (e, name, ' <- '.join(chain) or '(root)'))
             bodies.append('')
+        for sc, n in sorted(self.syscall_stubs.items()):
+            out.append('static void rt_sys_%s(rv_t* d%s) { rt_scalar(d, (uint64_t)-38); } /* ENOSYS: not on Win32 yet */'
+                       % (sc, ''.join(', const rv_t* a%d' % i for i in range(n))))
+        out.append('')
         # statics last: lowering the bodies above may have pulled library statics in
         for sid, (name, d) in self.statics.items():
             data = self.static_bytes(d)

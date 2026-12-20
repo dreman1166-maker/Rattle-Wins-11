@@ -429,6 +429,39 @@ static void rt_store_sized(const rv_t* place, const rv_t* v, uint32_t size) {
     memcpy((void*)(uintptr_t)place->addr, rt_bytes(v), size);
 }
 
+/* ---- M2: Linux system calls on Win32 (others are -ENOSYS stubs emitted by mir2c) ---- */
+static uint64_t rt_ptr(const rv_t* v) { return v->addr ? v->addr : rt_get_bits(v); }
+
+/* transmute: the source's bytes (size_of(from) == size_of(to)) reread as the target class.
+   A pointer source keeps its address in .addr, so it is spilled to 8 bytes first. */
+static void rt_transmute(rv_t* d, const rv_t* src, char scls, uint32_t size, char dcls) {
+    rv_t tmp;
+    if (scls == 'p') {
+        uint64_t a = rt_ptr(src);
+        memset(&tmp, 0, sizeof tmp);
+        memcpy(tmp.b, &a, 8);
+        rt_extract_at(d, &tmp, 0, size, dcls);
+        return;
+    }
+    /* copy first: d may be the same local as src, and rt_extract_at clears d */
+    rt_copy(&tmp, src);
+    rt_extract_at(d, &tmp, 0, size, dcls);
+    /* a large value stays indirect: point at the source's memory, not at the stack temp */
+    if (dcls == 'A' && size > RT_VAL_BYTES) d->addr = (uint64_t)(uintptr_t)rt_bytes(&tmp);
+}
+
+/* core::panicking's report(start, size) -> isize: the panic text, to stderr */
+static void rt_sys_report(rv_t* d, const rv_t* start, const rv_t* size) {
+    uint64_t n = rt_get_bits(size);
+    rt_write(RT_STD_ERROR, (const void*)(uintptr_t)rt_ptr(start), n);
+    rt_scalar(d, n);
+}
+/* exit_group(status: u8) */
+static void rt_sys_exit_group(rv_t* d, const rv_t* status) {
+    (void)d;
+    ExitProcess((unsigned int)(rt_get_bits(status) & 0xff));
+}
+
 static void rt_repeat(rv_t* d, const rv_t* v, uint32_t esize, uint64_t count, char cls) {
     uint64_t i;
     uint8_t one[8];

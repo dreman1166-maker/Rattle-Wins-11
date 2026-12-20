@@ -1,0 +1,9 @@
+// M2 regression: println! takes std's stdout lock, whose unlock path
+// reaches the `wake` futex intrinsic (Wake, tag 25). Single-threaded M2
+// lowers Wake to a no-op. Linux reference: stdout "ok", exit 48.
+#![dialect(Rust)]
+
+fn main() {
+    println!("ok");
+    std::process::exit(48);
+}

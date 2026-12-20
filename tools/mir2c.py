@@ -709,6 +709,15 @@ class Gen:
                 p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
                 v = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
                 self.emit('rt_swap(&l%d, %s, %s, %d, \'%s\');' % (dst, p, v, size, cls), ind)
+            elif intr[0] in ('Wait', 'Wake'):
+                # futex intrinsics; M2 is single-threaded (docs/m2-design.md §6): Wait(ptr, expected
+                # [, timeout_ns]) reads the word and returns at once (a futex wait may end early),
+                # Wake(ptr[, count]) wakes no one. Both evaluate their operands and return ().
+                lo, hi = (2, 3) if intr[0] == 'Wait' else (1, 2)
+                if not lo <= len(args) <= hi:
+                    raise Unsupported('intrinsic %r: %d operands' % (intr, len(args)))
+                argx = [self.operand_expr_setup(a, ltypes, gterms, ind, 8) for a in args]
+                self.emit('rt_futex_%s(&l%d, %s);' % (intr[0].lower(), dst, argx[0]), ind)
             elif intr[0] == 'Transmute':
                 # Transmute(from, to): the operand's bytes reread at `to`; the sizes must match
                 Lf, Lt = self.layout(intr[1], gterms), self.layout(intr[2], gterms)

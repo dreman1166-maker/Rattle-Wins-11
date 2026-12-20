@@ -470,6 +470,17 @@ static void rt_bulk(rv_t* d, int op, const rv_t* p, const rv_t* q, const rv_t* s
     rt_scalar(d, 0);
 }
 
+/* Futex intrinsics under M2's single-threaded contract (docs/m2-design.md §6). Wait reads the
+   u32 word, as upstream's wait loads it (a bad pointer faults here too), and returns at once: a
+   futex wait may end early, and with no other thread nothing could wake it. Wake has no sleepers
+   to wake. Both results are (). */
+static void rt_futex_wait(rv_t* d, const rv_t* p) {
+    volatile const uint32_t* w = (volatile const uint32_t*)(uintptr_t)rt_ptr(p);
+    (void)*w;
+    memset(d, 0, sizeof *d);
+}
+static void rt_futex_wake(rv_t* d, const rv_t* p) { (void)p; memset(d, 0, sizeof *d); }
+
 /* Values larger than RT_VAL_BYTES. The load/extract helpers leave such a value as a reference
    to its source bytes; a local of that size owns a buffer in its C frame, and these helpers copy
    the bytes into it at once, so the local keeps value semantics (a snapshot) however the source

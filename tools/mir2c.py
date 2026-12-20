@@ -715,6 +715,30 @@ class Gen:
                 p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
                 v = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
                 self.emit('rt_swap(&l%d, %s, %s, %d, \'%s\');' % (dst, p, v, size, cls), ind)
+            elif intr[0] in ('AtomicLoad', 'AtomicStore', 'CompareExchange'):
+                # (ordering, ty): AtomicLoad(ptr) -> T; AtomicStore(ptr, value) -> ();
+                # CompareExchange(ptr, expected, new) -> the value found (stored only if it was
+                # `expected`; pointers compare addresses). Same classes as Swap.
+                cls, bits, _ = ty_info(intr[2], gterms)
+                size = {'1': 1, '2': 2, '4': 4, '8': 8, 'b': 1, 'p': 8}.get(cls)
+                want = {'AtomicLoad': 1, 'AtomicStore': 2, 'CompareExchange': 3}[intr[0]]
+                rcls = 'u' if intr[0] == 'AtomicStore' else cls
+                if size is None or intr[1] not in ('AcquireRelease', 'SeqCst') or len(args) != want:
+                    raise Unsupported('intrinsic %r: %d operands' % (intr, len(args)))
+                if ltypes[dst][0] != rcls:
+                    raise Unsupported('intrinsic %r into a %r local' % (intr, ltypes[dst][0]))
+                argx = [self.operand_expr_setup(a, ltypes, gterms, ind, 8) for a in args]
+                if intr[0] == 'AtomicLoad':
+                    self.emit('rt_atomic_load(&l%d, %s, %d, \'%s\');' % (dst, argx[0], size, cls), ind)
+                elif intr[0] == 'AtomicStore':
+                    self.emit('rt_atomic_store(&l%d, %s, %s, %d, \'%s\');' % (dst, argx[0], argx[1], size, cls), ind)
+                else:
+                    self.emit('rt_cmpxchg(&l%d, %s, %s, %s, %d, \'%s\');' % (dst, argx[0], argx[1], argx[2], size, cls), ind)
+            elif intr[0] == 'SpinLoop':
+                # a spin-wait hint: x64 PAUSE; returns ()
+                if args:
+                    raise Unsupported('intrinsic %r: %d operands' % (intr, len(args)))
+                self.emit('rt_spin_loop(&l%d);' % dst, ind)
             elif intr[0] in ('Wait', 'Wake'):
                 # futex intrinsics; M2 is single-threaded (docs/m2-design.md §6): Wait(ptr, expected
                 # [, timeout_ns]) reads the word and returns at once (a futex wait may end early),

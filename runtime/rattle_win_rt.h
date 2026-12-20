@@ -578,6 +578,55 @@ static void rt_swap(rv_t* d, const rv_t* p, const rv_t* v, uint32_t size, char c
     if (cls == 'p') d->addr = old;
 }
 
+char _InterlockedCompareExchange8(char volatile* p, char x, char cmp);
+short _InterlockedCompareExchange16(short volatile* p, short x, short cmp);
+long _InterlockedCompareExchange(long volatile* p, long x, long cmp);
+__int64 _InterlockedCompareExchange64(__int64 volatile* p, __int64 x, __int64 cmp);
+void _mm_pause(void);
+#pragma intrinsic(_InterlockedCompareExchange8, _InterlockedCompareExchange16, _InterlockedCompareExchange, _InterlockedCompareExchange64, _mm_pause)
+
+static uint64_t rt_atomic_addr(const rv_t* p, uint32_t size) {
+    uint64_t a = rt_ptr(p);
+    if (a & (size - 1)) rt_panic("misaligned atomic");
+    return a;
+}
+static void rt_atomic_result(rv_t* d, uint64_t v, char cls) { rt_scalar(d, v); if (cls == 'p') d->addr = v; }
+
+/* AtomicLoad(ordering, ty): an aligned x64 load is atomic and, being a load, already ordered as
+   SeqCst requires once every SeqCst store is a locked exchange (rt_atomic_store); volatile keeps
+   the compiler from caching or reordering it. */
+static void rt_atomic_load(rv_t* d, const rv_t* p, uint32_t size, char cls) {
+    uint64_t a = rt_atomic_addr(p, size), v;
+    switch (size) {
+    case 1: v = *(volatile uint8_t*)(uintptr_t)a; break;
+    case 2: v = *(volatile uint16_t*)(uintptr_t)a; break;
+    case 4: v = *(volatile uint32_t*)(uintptr_t)a; break;
+    default: v = *(volatile uint64_t*)(uintptr_t)a; break;
+    }
+    rt_atomic_result(d, v, cls);
+}
+/* AtomicStore(ordering, ty): an exchange whose old value is dropped (a full barrier). Result (). */
+static void rt_atomic_store(rv_t* d, const rv_t* p, const rv_t* v, uint32_t size, char cls) {
+    rv_t old;
+    rt_swap(&old, p, v, size, cls);
+    memset(d, 0, sizeof *d);
+}
+/* CompareExchange(ordering, ty)(ptr, expected, new) -> the value found; it stored `new` only if
+   that was `expected`. A pointer compares and stores its address. */
+static void rt_cmpxchg(rv_t* d, const rv_t* p, const rv_t* e, const rv_t* n, uint32_t size, char cls) {
+    uint64_t a = rt_atomic_addr(p, size), old;
+    uint64_t ev = cls == 'p' ? rt_ptr(e) : rt_get_bits(e), nv = cls == 'p' ? rt_ptr(n) : rt_get_bits(n);
+    switch (size) {
+    case 1: old = (uint8_t)_InterlockedCompareExchange8((char volatile*)(uintptr_t)a, (char)nv, (char)ev); break;
+    case 2: old = (uint16_t)_InterlockedCompareExchange16((short volatile*)(uintptr_t)a, (short)nv, (short)ev); break;
+    case 4: old = (uint32_t)_InterlockedCompareExchange((long volatile*)(uintptr_t)a, (long)nv, (long)ev); break;
+    case 8: old = (uint64_t)_InterlockedCompareExchange64((__int64 volatile*)(uintptr_t)a, (__int64)nv, (__int64)ev); break;
+    default: rt_panic("atomic size"); return;
+    }
+    rt_atomic_result(d, old, cls);
+}
+static void rt_spin_loop(rv_t* d) { _mm_pause(); memset(d, 0, sizeof *d); }
+
 /* transmute: the source's bytes (size_of(from) == size_of(to)) reread as the target class.
    A pointer source keeps its address in .addr, so it is spilled to 8 bytes first. */
 static void rt_transmute(rv_t* d, const rv_t* src, char scls, uint32_t size, char dcls) {

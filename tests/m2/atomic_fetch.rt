@@ -1,0 +1,16 @@
+// M2 targeted regression: Intrinsic::Fetch(Add Wrapping, ordering, ty) - fetch_add, which the
+// heap's remote-free counters use (vec_string). Returns the old value; wraps on overflow.
+#![dialect(Rust)]
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+fn main() {
+    let n = AtomicUsize::new(40);
+    let o1 = n.fetch_add(2, Ordering::SeqCst);            // 40
+    let o2 = n.fetch_add(1usize << 40, Ordering::Relaxed); // 42
+    let now = n.load(Ordering::SeqCst);                   // 2^40 + 42
+    let b = AtomicU8::new(250);
+    let o3 = b.fetch_add(10, Ordering::AcqRel);           // 250, wraps to 4
+    let r = o1 + o2 + (now >> 40) + (now & 0xff) + o3 as usize + b.load(Ordering::Relaxed) as usize;
+    // 40 + 42 + 1 + 42 + 250 + 4 = 379; exit 379 - 200 = 179
+    std::process::exit(r as i32 - 200);
+}

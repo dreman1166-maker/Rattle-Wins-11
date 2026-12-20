@@ -1,0 +1,29 @@
+// M2 targeted regression: the heap's page source, Intrinsic::MapPages/RemapPages/UnmapPages.
+// A Vec grows from empty past several 64 KiB mappings (each growth may remap), a String grows
+// byte by byte, and both are freed; then a second Vec reuses the heap. No println!.
+#![dialect(Rust)]
+
+fn main() {
+    let mut v: Vec<u64> = Vec::new();
+    let mut i: u64 = 0;
+    while i < 40000 {                       // 320 000 bytes at the end
+        v.push(i);
+        i += 1;
+    }
+    let mut total: u64 = 0;
+    for x in v.iter() {
+        total += *x;                        // 40000 * 39999 / 2 = 799 980 000
+    }
+    let mut s = String::new();
+    let mut k = 0;
+    while k < 3000 {
+        s.push((b'a' + (k % 26) as u8) as char);
+        k += 1;
+    }
+    let tail = s.as_bytes()[2999];          // 2999 % 26 = 9 -> 'j' = 106
+    drop(v);
+    drop(s);
+    let w: Vec<u32> = vec![7; 50000];       // 200 000 bytes, zero-initialized pages reused
+    let r = (total % 1000) as u32 + tail as u32 + w[49999];   // 0 + 106 + 7 = 113
+    std::process::exit(r as i32);
+}

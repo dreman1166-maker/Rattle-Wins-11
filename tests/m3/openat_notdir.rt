@@ -1,0 +1,79 @@
+// M3 targeted regression: openat with a relative path under a descriptor of a regular file is
+// ENOTDIR (Linux semantics), and nothing is created even with O_CREAT. The regular file is the
+// program's own: containment first (the working directory must be an absolute path ending in
+// out/tests/m3, the runner's test directory, or nothing is created), then an exclusive create
+// (O_CREAT | O_EXCL refuses an existing name, which is left untouched), and it is removed by its
+// relative name only after that create succeeded. No path is printed. Cases:
+//   a  getcwd is absolute and ends in out/tests/m3
+//   b  F = openat(AT_FDCWD, <name>, O_RDWR | O_CREAT | O_EXCL) creates the file, and fstat says
+//      it is a regular file (S_IFREG)
+//   c  openat(F, "x", O_RDONLY) is ENOTDIR
+//   d  openat(F, ".", O_DIRECTORY) is ENOTDIR
+//   e  openat(F, "x", O_RDWR | O_CREAT | O_EXCL) is ENOTDIR (nothing is created)
+//   f  close(F), unlinkat(AT_FDCWD, <name>, 0) succeed, and the name is then gone (ENOENT)
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_RDWR: u32 = 2;
+const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const ENOENT: isize = -2;
+const EBADF: isize = -9;
+const ENOTDIR: isize = -20;
+const ENOSYS: isize = -38;
+
+fn ends_with(s: &[u8], tail: &[u8]) -> bool {
+    s.len() >= tail.len() && &s[s.len() - tail.len()..] == tail
+}
+
+fn main() {
+    let mut cwd = [0u8; 4096];
+    let got = linux::getcwd(&mut cwd);
+    if got <= 1 || got as usize > 3900 { std::process::exit(1); }
+    let n = got as usize - 1;                             // bytes before the NUL
+    let path = &cwd[..n];
+    let absolute = path[0] == b'/' || (n >= 3 && path[1] == b':' && (path[2] == b'\\' || path[2] == b'/'));
+    let contained = ends_with(path, b"/out/tests/m3") || ends_with(path, b"\\out\\tests\\m3");
+    if !absolute || !contained { std::process::exit(2); } // not the test directory: create nothing
+    let a = 10;
+
+    let name = b"rattle_m3_openat_notdir.tmp\0";
+    let ffd = linux::openat(AT_FDCWD, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600);
+    if ffd < 0 { std::process::exit(3); }                 // exists or cannot be made: touch nothing
+    let fdf = ffd as u32;                                 // made here: ours to remove
+
+    let mut st = [0u8; 144];
+    let mode = if linux::fstat(fdf, &mut st) == 0 {
+        (st[24] as u32) | ((st[25] as u32) << 8) | ((st[26] as u32) << 16) | ((st[27] as u32) << 24)
+    } else { 0 };
+    let b = if mode & 0o170000 == 0o100000 { 20 } else { 4 };
+
+    let c = match linux::openat(fdf, b"x\0", O_CLOEXEC, 0) {
+        ENOTDIR => 30,
+        ENOSYS => 5,
+        EBADF => 6,
+        r => { if r >= 0 { let _ = unsafe { linux::close(r as u32) }; } 7 }
+    };
+    let d = match linux::openat(fdf, b".\0", O_DIRECTORY | O_CLOEXEC, 0) {
+        ENOTDIR => 40,
+        ENOSYS => 8,
+        EBADF => 9,
+        r => { if r >= 0 { let _ = unsafe { linux::close(r as u32) }; } 11 }
+    };
+    let e = match linux::openat(fdf, b"x\0", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) {
+        ENOTDIR => 50,
+        ENOSYS => 12,
+        EBADF => 13,
+        r => { if r >= 0 { let _ = unsafe { linux::close(r as u32) }; } 14 }
+    };
+
+    let closed = unsafe { linux::close(fdf) } == 0;
+    let removed = linux::unlinkat(AT_FDCWD, name, 0) == 0;
+    let gone = linux::openat(AT_FDCWD, name, O_CLOEXEC, 0) == ENOENT;
+    let f = if closed && removed && gone { 60 } else { 15 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

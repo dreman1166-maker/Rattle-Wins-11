@@ -1,0 +1,98 @@
+// M3 targeted regression: unlinkat with a relative path under a real directory descriptor removes
+// the name in that directory (Linux semantics): a file with flags 0, a directory only with
+// AT_REMOVEDIR (EISDIR without it), a missing name is ENOENT, a never-opened fd is EBADF and a
+// regular-file fd is ENOTDIR. Containment first: the working directory must be an absolute path
+// ending in out/tests/m3 (the runner's test directory), or nothing is created. The program makes
+// its own parent directory (mkdirat refuses an existing name, which is then left untouched), so
+// every object inside it is the program's own. Each object is removed only if this run created
+// it: through the descriptor under test, else, if that failed, by its AT_FDCWD-relative name.
+// No path is printed. Cases:
+//   a  getcwd is absolute and ends in out/tests/m3
+//   b  under P = openat(<parent>, O_DIRECTORY): file "f" (O_CREAT|O_EXCL, closed), file "g"
+//      (O_CREAT|O_EXCL, kept open as G) and directory "d" (mkdirat) are created
+//   c  unlinkat(P, "f", 0) succeeds, and "<parent>/f" is then ENOENT from AT_FDCWD
+//   d  unlinkat(P, "f", 0) again is ENOENT, and unlinkat(P, "d", 0) is EISDIR
+//   e  unlinkat(P, "d", AT_REMOVEDIR) succeeds, and "<parent>/d" is then ENOENT from AT_FDCWD
+//   f  unlinkat(200, "x", 0) is EBADF and unlinkat(G, "x", 0) is ENOTDIR (200 was never opened);
+//      then G is closed, unlinkat(P, "g", 0) removes it, P is closed and the parent is removed,
+//      so the parent name is ENOENT at the end
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_RDWR: u32 = 2;
+const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const AT_REMOVEDIR: u32 = 0x200;
+const ENOENT: isize = -2;
+const EBADF: isize = -9;
+const ENOTDIR: isize = -20;
+const EISDIR: isize = -21;
+const ENOSYS: isize = -38;
+
+fn ends_with(s: &[u8], tail: &[u8]) -> bool {
+    s.len() >= tail.len() && &s[s.len() - tail.len()..] == tail
+}
+
+fn shut(fd: isize) -> bool { fd >= 0 && unsafe { linux::close(fd as u32) } == 0 }
+
+fn missing(path: &[u8], flags: u32) -> bool { linux::openat(AT_FDCWD, path, flags | O_CLOEXEC, 0) == ENOENT }
+
+fn main() {
+    let mut cwd = [0u8; 4096];
+    let got = linux::getcwd(&mut cwd);
+    if got <= 1 || got as usize > 3900 { std::process::exit(1); }
+    let n = got as usize - 1;                             // bytes before the NUL
+    let path = &cwd[..n];
+    let absolute = path[0] == b'/' || (n >= 3 && path[1] == b':' && (path[2] == b'\\' || path[2] == b'/'));
+    let contained = ends_with(path, b"/out/tests/m3") || ends_with(path, b"\\out\\tests\\m3");
+    if !absolute || !contained { std::process::exit(2); } // not the test directory: create nothing
+    let a = 10;
+
+    let parent = b"rattle_m3_unlinkat_parent\0";
+    if linux::mkdirat(AT_FDCWD, parent, 0o777) != 0 { std::process::exit(3); }   // exists: touch nothing
+    // From here on the parent is ours, and so is everything this run creates inside it.
+    let pfd = linux::openat(AT_FDCWD, parent, O_DIRECTORY | O_CLOEXEC, 0);
+    let p = if pfd >= 0 { pfd as u32 } else { 200 };
+    let ffd = if pfd >= 0 { linux::openat(p, b"f\0", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) } else { -1 };
+    let f_made = ffd >= 0;
+    let f_closed = shut(ffd);
+    let gfd = if pfd >= 0 { linux::openat(p, b"g\0", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) } else { -1 };
+    let g_made = gfd >= 0;
+    let d_made = pfd >= 0 && linux::mkdirat(p, b"d\0", 0o777) == 0;
+    let b = if pfd >= 0 && f_made && f_closed && g_made && d_made { 20 } else { 4 };
+
+    let f_gone = f_made && linux::unlinkat(p, b"f\0", 0) == 0;
+    let c = if f_gone && missing(b"rattle_m3_unlinkat_parent/f\0", 0) { 30 }
+            else if f_made && linux::unlinkat(p, b"f\0", 0) == ENOSYS { 5 } else { 6 };
+
+    let again = linux::unlinkat(p, b"f\0", 0);
+    let isdir = linux::unlinkat(p, b"d\0", 0);
+    let d = if f_gone && again == ENOENT && d_made && isdir == EISDIR { 40 }
+            else if again == ENOSYS || isdir == ENOSYS { 7 } else { 8 };
+
+    let d_gone = d_made && linux::unlinkat(p, b"d\0", AT_REMOVEDIR) == 0;
+    let e = if d_gone && missing(b"rattle_m3_unlinkat_parent/d\0", O_DIRECTORY) { 50 }
+            else if d_made && linux::unlinkat(p, b"d\0", AT_REMOVEDIR) == ENOSYS { 9 } else { 11 };
+
+    let badfd = linux::unlinkat(200, b"x\0", 0);
+    let notdir = if g_made { linux::unlinkat(gfd as u32, b"x\0", 0) } else { 0 };
+    let g_closed = shut(gfd);
+    let g_gone = g_made && linux::unlinkat(p, b"g\0", 0) == 0;
+
+    // Fallback cleanup, only for objects this run created and the descriptor path did not remove.
+    let f_left = f_made && !f_gone && linux::unlinkat(AT_FDCWD, b"rattle_m3_unlinkat_parent/f\0", 0) != 0;
+    let g_left = g_made && !g_gone && linux::unlinkat(AT_FDCWD, b"rattle_m3_unlinkat_parent/g\0", 0) != 0;
+    let d_left = d_made && !d_gone
+        && linux::unlinkat(AT_FDCWD, b"rattle_m3_unlinkat_parent/d\0", AT_REMOVEDIR) != 0;
+    let p_closed = shut(pfd);
+    let parent_gone = linux::unlinkat(AT_FDCWD, parent, AT_REMOVEDIR) == 0 && missing(parent, O_DIRECTORY);
+    let clean = !f_left && !g_left && !d_left && parent_gone;
+    let f = if badfd == EBADF && notdir == ENOTDIR && g_closed && g_gone && p_closed && clean { 60 }
+            else if !clean { 12 }
+            else if badfd == ENOSYS || notdir == ENOSYS { 13 } else { 14 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

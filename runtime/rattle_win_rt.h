@@ -846,11 +846,13 @@ static int rt_dirfd_ok(const rv_t* dirfd, const uint16_t* path) {
     int absolute = path[0] == '/' || path[0] == '\\' || (path[0] && path[1] == ':');
     return (uint32_t)rt_get_bits(dirfd) == (uint32_t)-100 || absolute;
 }
+static const uint16_t* rt_at_path(const rv_t* dirfd, const uint16_t* w, uint64_t* err);  /* below */
 
 /* openat(dirfd, path, flags, mode, path_size) -> fd. Linux flags: access O_RDONLY 0 / O_WRONLY 1 /
    O_RDWR 2, O_CREAT 0o100, O_EXCL 0o200, O_TRUNC 0o1000, O_APPEND 0o2000, O_DIRECTORY 0o200000;
    O_CLOEXEC and the rest have no Win32 meaning here. Files are shared for read, write and delete,
-   so an open file can be unlinked as on Linux. mode (permission bits) has no Win32 counterpart. */
+   so an open file can be unlinked as on Linux. mode (permission bits) has no Win32 counterpart.
+   A relative path under a real dirfd is resolved as rt_at_path does (EBADF, ENOTDIR). */
 static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* flags, const rv_t* mode, const rv_t* size) {
     uint64_t err = 0, fd;
     uint32_t f = (uint32_t)rt_get_bits(flags), acc = f & 3;
@@ -859,7 +861,8 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     const uint16_t* w = rt_path(path, size, &err);
     (void)mode;
     if (!w) { rt_fail(d, err); return; }
-    if (!rt_dirfd_ok(dirfd, w)) { rt_fail(d, 38); return; }
+    w = rt_at_path(dirfd, w, &err);
+    if (!w) { rt_fail(d, err); return; }
     for (fd = 3; fd < RT_MAX_FDS && rt_fds[fd]; fd++) {}
     if (fd == RT_MAX_FDS) { rt_fail(d, 24); return; }           /* EMFILE */
     access = acc == 0 ? 0x80000000UL : acc == 1 ? 0x40000000UL : 0xC0000000UL;   /* GENERIC_READ/WRITE */
@@ -956,7 +959,8 @@ static void rt_sys_fstat(rv_t* d, const rv_t* fd, const rv_t* status) {
 }
 /* newfstatat(dirfd, path, status, flags, path_size) -> 0, the same struct stat as fstat.
    AT_EMPTY_PATH (0x1000) with an empty path stats dirfd itself; AT_SYMLINK_NOFOLLOW (0x100)
-   opens a reparse point rather than its target. The path is opened for attributes only. */
+   opens a reparse point rather than its target. The path is opened for attributes only. A relative
+   path under a real dirfd is resolved as rt_at_path does (EBADF, ENOTDIR). */
 static void rt_sys_newfstatat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* status, const rv_t* flags, const rv_t* size) {
     uint64_t err = 0, f = rt_get_bits(flags);
     uint8_t* st = (uint8_t*)(uintptr_t)rt_ptr(status);
@@ -972,7 +976,8 @@ static void rt_sys_newfstatat(rv_t* d, const rv_t* dirfd, const rv_t* path, cons
     }
     w = rt_path(path, size, &err);
     if (!w) { rt_fail(d, err); return; }
-    if (!rt_dirfd_ok(dirfd, w)) { rt_fail(d, 38); return; }
+    w = rt_at_path(dirfd, w, &err);
+    if (!w) { rt_fail(d, err); return; }
     if (f & 0x100) attrs |= 0x00200000UL;                         /* OPEN_REPARSE_POINT */
     h = CreateFileW(w, 0x80 /* FILE_READ_ATTRIBUTES */, 7, 0, 3 /* OPEN_EXISTING */, attrs, 0);
     if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
@@ -980,13 +985,15 @@ static void rt_sys_newfstatat(rv_t* d, const rv_t* dirfd, const rv_t* path, cons
     CloseHandle(h);
 }
 /* unlinkat(dirfd, path, flags, path_size) -> 0. AT_REMOVEDIR (0x200) removes a directory;
-   otherwise a directory is EISDIR, as on Linux. */
+   otherwise a directory is EISDIR, as on Linux. A relative path under a real dirfd is resolved as
+   rt_at_path does (EBADF, ENOTDIR). */
 static void rt_sys_unlinkat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* flags, const rv_t* size) {
     uint64_t err = 0;
     const uint16_t* w = rt_path(path, size, &err);
     DWORD a;
     if (!w) { rt_fail(d, err); return; }
-    if (!rt_dirfd_ok(dirfd, w)) { rt_fail(d, 38); return; }
+    w = rt_at_path(dirfd, w, &err);
+    if (!w) { rt_fail(d, err); return; }
     if (rt_get_bits(flags) & 0x200) {
         if (!RemoveDirectoryW(w)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
         rt_scalar(d, 0);

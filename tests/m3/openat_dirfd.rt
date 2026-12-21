@@ -1,0 +1,63 @@
+// M3 targeted regression: openat with a relative path under a real directory descriptor resolves
+// the path in that directory (Linux semantics). Non-mutating: it only opens directories and
+// compares their identity with fstat (st_dev, st_ino). The working directory's own name comes
+// from getcwd, so nothing is hard-coded and no path is printed. Cases:
+//   a  getcwd succeeds and its last component is not empty
+//   b  P = openat(AT_FDCWD, "..") and D = openat(AT_FDCWD, ".") give descriptors (O_DIRECTORY)
+//   c  X = openat(P, <last component>) gives a descriptor (relative under a real fd)
+//   d  X is the same directory as D
+//   e  Y = openat(D, "..") gives a descriptor and is the same directory as P
+//   f  openat(D, "<missing>") is ENOENT, and openat(200, "x") is EBADF (200 was never opened)
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const ENOENT: isize = -2;
+const EBADF: isize = -9;
+
+fn word(s: &[u8; 144], at: usize) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0;
+    while i < 8 { v |= (s[at + i] as u64) << (8 * i); i += 1; }
+    v
+}
+
+fn same(a: isize, b: isize) -> bool {
+    if a < 0 || b < 0 { return false; }
+    let mut sa = [0u8; 144];
+    let mut sb = [0u8; 144];
+    linux::fstat(a as u32, &mut sa) == 0 && linux::fstat(b as u32, &mut sb) == 0
+        && word(&sa, 0) == word(&sb, 0) && word(&sa, 8) == word(&sb, 8)
+}
+
+fn shut(fd: isize) { if fd >= 0 { let _ = unsafe { linux::close(fd as u32) }; } }
+
+fn main() {
+    let mut cwd = [0u8; 4096];
+    let got = linux::getcwd(&mut cwd);
+    let n = if got > 1 { got as usize - 1 } else { 0 };
+    let mut start = n;
+    while start > 0 && cwd[start - 1] != b'/' && cwd[start - 1] != b'\\' { start -= 1; }
+    let a = if n > 0 && start < n && start > 0 { 10 } else { 1 };
+    let mut last = [0u8; 4096];
+    let mut k = 0;
+    while start + k < n { last[k] = cwd[start + k]; k += 1; }
+    let lastz = &last[..k + 1];                           // the component and its NUL
+
+    let p = linux::openat(AT_FDCWD, b"..\0", O_DIRECTORY | O_CLOEXEC, 0);
+    let d = linux::openat(AT_FDCWD, b".\0", O_DIRECTORY | O_CLOEXEC, 0);
+    let b = if p >= 0 && d >= 0 { 20 } else { 2 };
+    let x = if p >= 0 && a == 10 { linux::openat(p as u32, lastz, O_DIRECTORY | O_CLOEXEC, 0) } else { -1 };
+    let c = if x >= 0 { 30 } else { 3 };
+    let dd = if same(x, d) { 40 } else { 4 };
+    let y = if d >= 0 { linux::openat(d as u32, b"..\0", O_DIRECTORY | O_CLOEXEC, 0) } else { -1 };
+    let e = if y >= 0 && same(y, p) { 50 } else { 5 };
+    let missing = if d >= 0 { linux::openat(d as u32, b"rattle_m3_openat_dirfd_missing\0", O_CLOEXEC, 0) } else { 0 };
+    let bad = linux::openat(200, b"x\0", O_CLOEXEC, 0);
+    let f = if missing == ENOENT && bad == EBADF { 60 } else { 6 };
+    shut(x); shut(y); shut(p); shut(d);
+    std::process::exit(a + b + c + dd + e + f);           // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

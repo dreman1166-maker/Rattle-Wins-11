@@ -1,0 +1,127 @@
+// M3 targeted regression: openat with O_CREAT, O_EXCL and O_TRUNC under a real directory
+// descriptor (Linux semantics), with write-only descriptors: create, refuse to re-create, truncate,
+// and fstat through a write-only descriptor. Containment first: the working directory must be an
+// absolute path ending in out/tests/m3 (the runner's test directory), or nothing is created. The
+// program makes its own parent directory (mkdirat refuses an existing name, which is then left
+// untouched), so every object inside it is the program's own. Each object is removed only if this
+// run created it, one at a time, through the descriptor, else by its AT_FDCWD-relative name; the
+// parent goes last with AT_REMOVEDIR, which fails on a non-empty directory. No path is printed.
+// Cases:
+//   a  getcwd is absolute and ends in out/tests/m3
+//   b  the parent is created and P = openat(<parent>, O_DIRECTORY) gives a descriptor
+//   c  W = openat(P, "f", O_WRONLY | O_CREAT | O_EXCL) creates "f"; write(W, "hello") is 5; fstat(W)
+//      (write-only) says a regular file of size 5
+//   d  openat(P, "f", O_WRONLY | O_CREAT | O_EXCL) is EEXIST, and openat(P, "h", O_WRONLY | O_TRUNC)
+//      is ENOENT and creates nothing ("h" still ENOENT)
+//   e  T = openat(P, "f", O_WRONLY | O_TRUNC) leaves size 0 (fstat(T)); write(T, "abc") is 3; then
+//      U = openat(P, "f", O_RDWR | O_CREAT | O_TRUNC) on the existing file leaves size 0 again
+//   f  G = openat(P, "g", O_WRONLY | O_CREAT) creates the missing "g" with size 0; then "f" and "g"
+//      are removed through P, P is closed and the parent removed, so its name is ENOENT at the end
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_WRONLY: u32 = 1;
+const O_RDWR: u32 = 2;
+const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
+const O_TRUNC: u32 = 0o1000;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const AT_REMOVEDIR: u32 = 0x200;
+const ENOENT: isize = -2;
+const EEXIST: isize = -17;
+const ENOSYS: isize = -38;
+
+fn ends_with(s: &[u8], tail: &[u8]) -> bool {
+    s.len() >= tail.len() && &s[s.len() - tail.len()..] == tail
+}
+
+fn shut(fd: isize) -> bool { fd >= 0 && unsafe { linux::close(fd as u32) } == 0 }
+
+fn word(s: &[u8; 144], at: usize) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0;
+    while i < 8 { v |= (s[at + i] as u64) << (8 * i); i += 1; }
+    v
+}
+
+// 1 + size for a regular file, 0 if fstat fails or it is not a regular file
+fn reg_size(fd: isize) -> u64 {
+    if fd < 0 { return 0; }
+    let mut st = [0u8; 144];
+    if linux::fstat(fd as u32, &mut st) != 0 { return 0; }
+    let mode = (st[24] as u32) | ((st[25] as u32) << 8) | ((st[26] as u32) << 16) | ((st[27] as u32) << 24);
+    if mode & 0o170000 != 0o100000 { return 0; }
+    1 + word(&st, 48)
+}
+
+fn main() {
+    let mut cwd = [0u8; 4096];
+    let got = linux::getcwd(&mut cwd);
+    if got <= 1 || got as usize > 3900 { std::process::exit(1); }
+    let n = got as usize - 1;                             // bytes before the NUL
+    let path = &cwd[..n];
+    let absolute = path[0] == b'/' || (n >= 3 && path[1] == b':' && (path[2] == b'\\' || path[2] == b'/'));
+    let contained = ends_with(path, b"/out/tests/m3") || ends_with(path, b"\\out\\tests\\m3");
+    if !absolute || !contained { std::process::exit(2); } // not the test directory: create nothing
+    let a = 10;
+
+    let parent = b"rattle_m3_creat_parent\0";
+    if linux::mkdirat(AT_FDCWD, parent, 0o777) != 0 { std::process::exit(3); }   // exists: touch nothing
+    // From here on the parent is ours, and so is everything this run creates inside it.
+    let pfd = linux::openat(AT_FDCWD, parent, O_DIRECTORY | O_CLOEXEC, 0);
+    let p = if pfd >= 0 { pfd as u32 } else { 200 };
+    let b = if pfd >= 0 { 20 } else { 4 };
+
+    let wfd = if pfd >= 0 { linux::openat(p, b"f\0", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) } else { -1 };
+    let f_made = wfd >= 0;
+    let wrote = f_made && linux::write(wfd as u32, b"hello") == 5;
+    let w_size = reg_size(wfd);
+    let w_closed = shut(wfd);
+    let c = if f_made && wrote && w_size == 6 && w_closed { 30 }
+            else if wfd == ENOSYS { 5 } else if !f_made { 6 } else if !wrote { 7 } else if w_size == 0 { 8 } else { 9 };
+
+    let again = linux::openat(p, b"f\0", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600);
+    if again >= 0 { let _ = shut(again); }
+    let trunc_missing = linux::openat(p, b"h\0", O_WRONLY | O_TRUNC | O_CLOEXEC, 0);
+    let h_made = trunc_missing >= 0;
+    if h_made { let _ = shut(trunc_missing); }
+    let h_absent = linux::openat(p, b"h\0", O_CLOEXEC, 0) == ENOENT;
+    let d = if f_made && again == EEXIST && trunc_missing == ENOENT && h_absent { 40 }
+            else if again != EEXIST { 11 } else { 12 };
+
+    let tfd = if f_made { linux::openat(p, b"f\0", O_WRONLY | O_TRUNC | O_CLOEXEC, 0) } else { -1 };
+    let t_size = reg_size(tfd);
+    let t_wrote = tfd >= 0 && linux::write(tfd as u32, b"abc") == 3;
+    let t_after = reg_size(tfd);
+    let t_closed = shut(tfd);
+    let ufd = if f_made { linux::openat(p, b"f\0", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600) } else { -1 };
+    let u_size = reg_size(ufd);
+    let u_closed = shut(ufd);
+    let e = if t_size == 1 && t_wrote && t_after == 4 && t_closed && u_size == 1 && u_closed { 50 }
+            else if tfd < 0 { 13 } else if t_size != 1 { 14 } else if t_after != 4 { 15 } else { 16 };
+
+    let gfd = if pfd >= 0 { linux::openat(p, b"g\0", O_WRONLY | O_CREAT | O_CLOEXEC, 0o600) } else { -1 };
+    let g_made = gfd >= 0;
+    let g_size = reg_size(gfd);
+    let g_closed = shut(gfd);
+
+    // Removal one object at a time, only what this run created.
+    let f_ours = f_made || again >= 0;                    // a create that wrongly succeeded is ours too
+    let f_gone = f_ours && linux::unlinkat(p, b"f\0", 0) == 0;
+    let g_gone = g_made && linux::unlinkat(p, b"g\0", 0) == 0;
+    let h_gone = h_made && linux::unlinkat(p, b"h\0", 0) == 0;   // only if O_TRUNC wrongly created it
+    // Fallback by AT_FDCWD-relative name, only for created objects the descriptor path left.
+    let f_left = f_ours && !f_gone && linux::unlinkat(AT_FDCWD, b"rattle_m3_creat_parent/f\0", 0) != 0;
+    let g_left = g_made && !g_gone && linux::unlinkat(AT_FDCWD, b"rattle_m3_creat_parent/g\0", 0) != 0;
+    let h_left = h_made && !h_gone && linux::unlinkat(AT_FDCWD, b"rattle_m3_creat_parent/h\0", 0) != 0;
+    let p_closed = shut(pfd);
+    let parent_gone = linux::unlinkat(AT_FDCWD, parent, AT_REMOVEDIR) == 0
+        && linux::openat(AT_FDCWD, parent, O_DIRECTORY | O_CLOEXEC, 0) == ENOENT;
+    let clean = !f_left && !g_left && !h_left && parent_gone;
+    let f = if g_made && g_size == 1 && g_closed && f_gone && g_gone && !h_made && p_closed && clean { 60 }
+            else if !clean { 17 } else if !g_made { 18 } else if g_size != 1 { 19 } else { 21 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

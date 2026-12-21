@@ -1,0 +1,63 @@
+// M3 targeted regression: mkdirat with an absolute path and a real, different directory
+// descriptor succeeds and ignores the descriptor (Linux semantics). The absolute path is built at
+// run time from getcwd, so nothing is hard-coded. Containment: the working directory must be an
+// absolute path ending in out/tests/m3 (the runner's test directory), or the program creates
+// nothing. It makes its own parent by a relative name, refuses to run if that parent already
+// exists, and removes only what it created, by relative name. No path is printed. Cases:
+//   a  getcwd is absolute and ends in out/tests/m3
+//   b  mkdirat(AT_FDCWD, "rattle_m3_abs_parent") creates the parent (refuses if it exists)
+//   c  mkdirat(parent fd, "<cwd>/rattle_m3_abs_parent/child") succeeds: absolute, the fd is ignored
+//   d  openat(AT_FDCWD, "rattle_m3_abs_parent/child", O_DIRECTORY) finds it where expected
+//   e  the same mkdirat again is EEXIST
+//   f  cleanup by relative name of the child and the parent, both created here, succeeds
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const AT_REMOVEDIR: u32 = 0x200;
+const EEXIST: isize = -17;
+
+fn ends_with(s: &[u8], tail: &[u8]) -> bool {
+    s.len() >= tail.len() && &s[s.len() - tail.len()..] == tail
+}
+
+fn main() {
+    let mut cwd = [0u8; 4096];
+    let got = linux::getcwd(&mut cwd);
+    if got <= 1 || got as usize > 3900 { std::process::exit(1); }
+    let n = got as usize - 1;                             // bytes before the NUL
+    let path = &cwd[..n];
+    let absolute = path[0] == b'/' || (n >= 3 && path[1] == b':' && (path[2] == b'\\' || path[2] == b'/'));
+    let contained = ends_with(path, b"/out/tests/m3") || ends_with(path, b"\\out\\tests\\m3");
+    if !absolute || !contained { std::process::exit(2); } // not the test directory: create nothing
+    let a = 10;
+
+    if linux::mkdirat(AT_FDCWD, b"rattle_m3_abs_parent\0", 0o777) != 0 { std::process::exit(3); }
+    let b = 20;                                           // made here: ours to remove
+    let pfd = linux::openat(AT_FDCWD, b"rattle_m3_abs_parent\0", O_DIRECTORY | O_CLOEXEC, 0);
+
+    let mut abs = [0u8; 4096];
+    let leaf = b"/rattle_m3_abs_parent/child";
+    let mut k = 0;
+    while k < n { abs[k] = path[k]; k += 1; }
+    let mut j = 0;
+    while j < leaf.len() { abs[n + j] = leaf[j]; j += 1; }
+    let end = n + leaf.len() + 1;                         // keeps the NUL (abs is zeroed)
+
+    let dir = if pfd >= 0 { pfd as u32 } else { 200 };
+    let made = linux::mkdirat(dir, &abs[..end], 0o777);
+    let c = if pfd >= 0 && made == 0 { 30 } else { 4 };
+    let found = linux::openat(AT_FDCWD, b"rattle_m3_abs_parent/child\0", O_DIRECTORY | O_CLOEXEC, 0);
+    let d = if found >= 0 { 40 } else { 5 };
+    let e = if linux::mkdirat(dir, &abs[..end], 0o777) == EEXIST { 50 } else { 6 };
+
+    if found >= 0 { let _ = unsafe { linux::close(found as u32) }; }
+    if pfd >= 0 { let _ = unsafe { linux::close(pfd as u32) }; }
+    let child_gone = made != 0 || linux::unlinkat(AT_FDCWD, b"rattle_m3_abs_parent/child\0", AT_REMOVEDIR) == 0;
+    let parent_gone = linux::unlinkat(AT_FDCWD, b"rattle_m3_abs_parent\0", AT_REMOVEDIR) == 0;
+    let f = if made == 0 && child_gone && parent_gone { 60 } else { 7 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

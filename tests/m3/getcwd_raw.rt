@@ -1,0 +1,38 @@
+// M3 targeted regression (syscall coverage): the raw getcwd system call, through
+// std::os::linux::getcwd (library/std/src/os/linux.rt). Linux returns the length including the
+// terminating NUL, or -ERANGE (34) when the buffer is too small. Win32 stubbed it as ENOSYS. No
+// file system change. Cases:
+//   a  getcwd(4096 bytes) succeeds with a length n > 1
+//   b  the answer is n - 1 non-NUL bytes followed by one NUL
+//   c  it is an absolute path: Linux "/..." or, on Windows, "X:\..." / "X:/..." (the native form;
+//      std's unix Path::is_absolute does not accept it, so env::current_dir stays NotFound there)
+//   d  a 1-byte buffer is ERANGE
+//   e  a buffer of exactly n bytes succeeds with n and the same bytes
+//   f  a buffer of n - 1 bytes is ERANGE
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const ERANGE: isize = -34;
+const ENOSYS: isize = -38;
+
+fn main() {
+    let mut buf = [0u8; 4096];
+    let got = linux::getcwd(&mut buf);
+    let a = if got > 1 { 10 } else if got == ENOSYS { 1 } else { 2 };
+    let n = if got > 1 { got as usize } else { 1 };
+    let mut nul_only_at_end = buf[n - 1] == 0;
+    let mut i = 0;
+    while i + 1 < n { if buf[i] == 0 { nul_only_at_end = false; } i += 1; }
+    let b = if got > 1 && nul_only_at_end { 20 } else { 3 };
+    let unix = buf[0] == b'/';
+    let windows = n >= 4 && buf[1] == b':' && (buf[2] == b'\\' || buf[2] == b'/')
+        && ((buf[0] >= b'A' && buf[0] <= b'Z') || (buf[0] >= b'a' && buf[0] <= b'z'));
+    let c = if got > 1 && (unix || windows) { 30 } else { 4 };
+    let mut one = [0u8; 1];
+    let d = match linux::getcwd(&mut one) { ERANGE => 40, ENOSYS => 5, _ => 6 };
+    let mut exact = [0u8; 4096];
+    let e = if got > 1 && linux::getcwd(&mut exact[..n]) == got && exact[..n] == buf[..n] { 50 } else { 7 };
+    let f = if got > 1 && linux::getcwd(&mut exact[..n - 1]) == ERANGE { 60 } else { 8 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

@@ -1,0 +1,52 @@
+// M3 targeted regression (path round trip): the absolute path getcwd gives must name the current
+// directory when opened again. Opens it through openat(AT_FDCWD, cwd, O_DIRECTORY), opens "."
+// the same way, and compares the two with fstat: both directories, same st_dev and st_ino (on
+// Win32 the volume serial and file index). Raw std::os::linux calls only; nothing is created or
+// changed, and no path is printed. Cases:
+//   a  getcwd succeeds
+//   b  openat(AT_FDCWD, <cwd>, O_DIRECTORY | O_CLOEXEC) gives a descriptor
+//   c  openat(AT_FDCWD, ".", O_DIRECTORY | O_CLOEXEC) gives a descriptor
+//   d  fstat of both succeeds and both are directories (S_IFDIR)
+//   e  both have the same st_dev and st_ino
+//   f  both descriptors close
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+
+fn word(s: &[u8; 144], at: usize) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0;
+    while i < 8 { v |= (s[at + i] as u64) << (8 * i); i += 1; }
+    v
+}
+
+fn is_dir(s: &[u8; 144]) -> bool {
+    let mode = (s[24] as u32) | ((s[25] as u32) << 8) | ((s[26] as u32) << 16) | ((s[27] as u32) << 24);
+    mode & 0o170000 == 0o040000
+}
+
+fn main() {
+    let mut cwd = [0u8; 4096];
+    let got = linux::getcwd(&mut cwd);
+    let a = if got > 1 { 10 } else { 1 };
+    // cwd holds the path and its NUL when got > 1; otherwise open an empty name, which fails
+    let name = if got > 1 { &cwd[..got as usize] } else { &cwd[..1] };
+    let fa = linux::openat(AT_FDCWD, name, O_DIRECTORY | O_CLOEXEC, 0);
+    let b = if fa >= 0 { 20 } else { 2 };
+    let fd = linux::openat(AT_FDCWD, b".\0", O_DIRECTORY | O_CLOEXEC, 0);
+    let c = if fd >= 0 { 30 } else { 3 };
+    let mut sa = [0u8; 144];
+    let mut sd = [0u8; 144];
+    let ok_a = fa >= 0 && linux::fstat(fa as u32, &mut sa) == 0;
+    let ok_d = fd >= 0 && linux::fstat(fd as u32, &mut sd) == 0;
+    let d = if ok_a && ok_d && is_dir(&sa) && is_dir(&sd) { 40 } else { 4 };
+    let e = if ok_a && ok_d && word(&sa, 0) == word(&sd, 0) && word(&sa, 8) == word(&sd, 8) { 50 } else { 5 };
+    let ca = if fa >= 0 { unsafe { linux::close(fa as u32) } } else { -1 };
+    let cd = if fd >= 0 { unsafe { linux::close(fd as u32) } } else { -1 };
+    let f = if ca == 0 && cd == 0 { 60 } else { 6 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

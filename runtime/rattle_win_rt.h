@@ -28,6 +28,9 @@ __declspec(dllimport) BOOL __stdcall GetFileInformationByHandle(HANDLE h, void* 
 __declspec(dllimport) DWORD __stdcall GetFinalPathNameByHandleW(HANDLE h, uint16_t* buf, DWORD n, DWORD flags);
 __declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned int codepage, DWORD flags, const char* s, int n,
                                                         uint16_t* w, int wn);
+__declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned int codepage, DWORD flags, const uint16_t* w, int wn,
+                                                        char* s, int n, const char* def, int* used);
+__declspec(dllimport) DWORD __stdcall GetCurrentDirectoryW(DWORD n, uint16_t* buf);
 
 #define RT_STD_OUTPUT ((DWORD)-11)
 #define RT_STD_ERROR  ((DWORD)-12)
@@ -1058,6 +1061,26 @@ static void rt_sys_rmdir(rv_t* d, const rv_t* path, const rv_t* size) {
     if (!w) { rt_fail(d, err); return; }
     if (!RemoveDirectoryW(w)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
     rt_scalar(d, 0);
+}
+/* getcwd(buffer, size) -> the length including the NUL, or -ERANGE (34) if it does not fit, as on
+   Linux. The path is the native Windows form (X:\dir) in UTF-8, so it round-trips through rt_path;
+   std's unix Path::is_absolute does not accept that form, so env::current_dir answers NotFound
+   (docs/upstream/syscalls-runtime.md, open question "Paths"). A directory name that is not valid
+   UTF-16 (an unpaired surrogate) cannot be given in UTF-8 and is EIO. */
+static uint16_t rt_wcwd[32768];
+static void rt_sys_getcwd(rv_t* d, const rv_t* buf, const rv_t* size) {
+    char* out = (char*)(uintptr_t)rt_ptr(buf);
+    uint64_t n = rt_get_bits(size);
+    DWORD w = GetCurrentDirectoryW(32768, rt_wcwd);
+    int bytes;
+    if (w == 0) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    if (w >= 32768) { rt_fail(d, 36); return; }                        /* ENAMETOOLONG */
+    bytes = WideCharToMultiByte(65001 /* CP_UTF8 */, 0x80 /* WC_ERR_INVALID_CHARS */, rt_wcwd, (int)w, 0, 0, 0, 0);
+    if (bytes <= 0) { rt_fail(d, 5); return; }                         /* EIO */
+    if ((uint64_t)bytes + 1 > n) { rt_fail(d, 34); return; }           /* ERANGE */
+    WideCharToMultiByte(65001, 0x80, rt_wcwd, (int)w, out, bytes, 0, 0);
+    out[bytes] = 0;
+    rt_scalar(d, (uint64_t)bytes + 1);
 }
 /* exit_group(status: u8) */
 static void rt_sys_exit_group(rv_t* d, const rv_t* status) {

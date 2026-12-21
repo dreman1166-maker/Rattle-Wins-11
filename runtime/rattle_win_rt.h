@@ -26,7 +26,10 @@ __declspec(dllimport) DWORD __stdcall GetFileAttributesW(const uint16_t* name);
 __declspec(dllimport) DWORD __stdcall GetFileType(HANDLE h);
 __declspec(dllimport) BOOL __stdcall GetFileInformationByHandle(HANDLE h, void* info);
 __declspec(dllimport) DWORD __stdcall GetFinalPathNameByHandleW(HANDLE h, uint16_t* buf, DWORD n, DWORD flags);
+__declspec(dllimport) BOOL __stdcall SetFilePointerEx(HANDLE h, int64_t dist, int64_t* pos, DWORD method);  /* LARGE_INTEGER by value: one register on x64 */
+__declspec(dllimport) BOOL __stdcall SetFileInformationByHandle(HANDLE h, DWORD cls, void* info, DWORD size);
 __declspec(dllimport) BOOL __stdcall GetFileInformationByHandleEx(HANDLE h, DWORD cls, void* info, DWORD size);
+__declspec(dllimport) HANDLE __stdcall ReOpenFile(HANDLE h, DWORD access, DWORD share, DWORD flags);
 __declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned int codepage, DWORD flags, const char* s, int n,
                                                         uint16_t* w, int wn);
 __declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned int codepage, DWORD flags, const uint16_t* w, int wn,
@@ -807,6 +810,9 @@ static void rt_remap_pages(rv_t* d, const rv_t* p, const rv_t* size, const rv_t*
 #define RT_MAX_FDS 256
 #define RT_INVALID_HANDLE ((HANDLE)(intptr_t)-1)
 static HANDLE rt_fds[RT_MAX_FDS];
+/* 1 for an fd openat opened for writing with O_APPEND: its handle has FILE_APPEND_DATA (atomic
+   appends) but not FILE_WRITE_DATA, so ftruncate reopens it for writing (rt_sys_ftruncate) */
+static uint8_t rt_fd_append_w[RT_MAX_FDS];
 /* the number of directory entries getdents64 has given on each fd (rt_sys_getdents64) */
 static uint64_t rt_fd_dirpos[RT_MAX_FDS];
 static uint64_t rt_errno_of(DWORD e) {
@@ -880,6 +886,7 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     h = CreateFileW(w, access, 7 /* SHARE_READ|WRITE|DELETE */, 0, disposition, attrs, 0);
     if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
     rt_fds[fd] = h;
+    rt_fd_append_w[fd] = (f & 02000) && acc != 0;
     rt_fd_dirpos[fd] = 0;
     rt_scalar(d, fd);
 }
@@ -909,6 +916,47 @@ static void rt_sys_write(rv_t* d, const rv_t* fd, const rv_t* bytes, const rv_t*
     }
     rt_scalar(d, (uint64_t)done);
 }
+/* lseek(fd, offset, whence) -> the new offset. SEEK_SET 0 / SEEK_CUR 1 / SEEK_END 2 are Win32's
+   FILE_BEGIN / FILE_CURRENT / FILE_END. Another whence (SEEK_DATA and SEEK_HOLE included) is
+   EINVAL, a pipe or console is ESPIPE, and an offset that would fall below 0 is EINVAL and leaves
+   the offset as it was (ERROR_NEGATIVE_SEEK), as on Linux. */
+static void rt_sys_lseek(rv_t* d, const rv_t* fd, const rv_t* off, const rv_t* whence) {
+    HANDLE h = rt_fd_handle(rt_get_bits(fd) & 0xffffffffULL);
+    uint32_t w = (uint32_t)rt_get_bits(whence);
+    int64_t pos = 0;
+    if (!h) { rt_fail(d, 9); return; }
+    if (GetFileType(h) != 1 /* FILE_TYPE_DISK */) { rt_fail(d, 29); return; }
+    if (w > 2) { rt_fail(d, 22); return; }
+    if (!SetFilePointerEx(h, (int64_t)rt_get_bits(off), &pos, w)) {
+        DWORD e = GetLastError();
+        rt_fail(d, e == 131 /* NEGATIVE_SEEK */ || e == 87 /* INVALID_PARAMETER */ ? 22 : rt_errno_of(e));
+        return;
+    }
+    rt_scalar(d, (uint64_t)pos);
+}
+/* ftruncate(fd, length) -> 0: sets the end of file without moving the offset (FileEndOfFileInfo);
+   a longer file reads zeros past the old end. A length above INT64_MAX, a descriptor that is not a
+   disk file, or one not open for writing (Win32 ACCESS_DENIED) is EINVAL, as on Linux. An O_APPEND
+   descriptor open for writing is writable on Linux, but its handle lacks FILE_WRITE_DATA: the same
+   file is reopened for writing (ReOpenFile, same sharing) just for the truncation. */
+static void rt_sys_ftruncate(rv_t* d, const rv_t* fd, const rv_t* len) {
+    uint64_t f = rt_get_bits(fd) & 0xffffffffULL;
+    HANDLE h = rt_fd_handle(f), w;
+    uint64_t n = rt_get_bits(len);
+    DWORD e;
+    if (!h) { rt_fail(d, 9); return; }
+    if ((int64_t)n < 0 || GetFileType(h) != 1 /* FILE_TYPE_DISK */) { rt_fail(d, 22); return; }
+    if (SetFileInformationByHandle(h, 6 /* FileEndOfFileInfo */, &n, 8)) { rt_scalar(d, 0); return; }
+    e = GetLastError();
+    if (e == 5 && f < RT_MAX_FDS && rt_fd_append_w[f]) {
+        w = ReOpenFile(h, 0x40000000UL /* GENERIC_WRITE */, 7 /* SHARE_READ|WRITE|DELETE */, 0);
+        if (w == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+        if (SetFileInformationByHandle(w, 6, &n, 8)) { CloseHandle(w); rt_scalar(d, 0); return; }
+        e = GetLastError();
+        CloseHandle(w);
+    }
+    rt_fail(d, e == 5 || e == 87 ? 22 : rt_errno_of(e));
+}
 /* close(fd) -> 0. The standard fds stay open (their handles belong to the process). */
 static void rt_sys_close(rv_t* d, const rv_t* fd) {
     uint64_t f = rt_get_bits(fd) & 0xffffffffULL;
@@ -916,6 +964,7 @@ static void rt_sys_close(rv_t* d, const rv_t* fd) {
     if (f >= RT_MAX_FDS || !rt_fds[f]) { rt_fail(d, 9); return; }
     CloseHandle(rt_fds[f]);
     rt_fds[f] = 0;
+    rt_fd_append_w[f] = 0;
     rt_fd_dirpos[f] = 0;
     rt_scalar(d, 0);
 }

@@ -1,0 +1,137 @@
+// M3 targeted regression: lseek and ftruncate on a regular file (Linux semantics), through the raw
+// std::os::linux wrappers. Containment first: the working directory must be an absolute path
+// ending in out/tests/m3 (the runner's test directory), or nothing is created. The program makes
+// its own parent directory (mkdirat refuses an existing name, which is then left untouched) and
+// one file inside it (O_CREAT | O_EXCL), and removes only those, one at a time: the file through
+// the parent descriptor, else by its AT_FDCWD-relative name, then the parent with AT_REMOVEDIR,
+// which fails on a non-empty directory. No path is printed. Cases:
+//   a  getcwd is absolute and ends in out/tests/m3
+//   b  the parent and F = openat(P, "f", O_RDWR | O_CREAT | O_EXCL) are created; write(F,
+//      "hello world") is 11
+//   c  lseek(F, 0, SEEK_CUR) is 11; lseek(F, 0, SEEK_SET) is 0; read 5 gives "hello"; SEEK_CUR is 5
+//   d  lseek(F, -5, SEEK_END) is 6 and read gives "world"; lseek(F, 3, SEEK_SET) is 3 and
+//      lseek(F, 2, SEEK_CUR) is 5
+//   e  ftruncate(F, 4) leaves size 4 and the offset at 5 (SEEK_CUR); SEEK_END is 4; ftruncate(F, 8)
+//      leaves size 8, and read at 4 gives four zero bytes
+//   f  lseek(F, -1, SEEK_SET) is EINVAL and the offset is kept; lseek(F, 0, 7) is EINVAL;
+//      lseek(200, 0, SEEK_SET) and ftruncate(200, 0) are EBADF (200 was never opened);
+//      ftruncate(R, 0) on a read-only R is EINVAL and the size stays 8; then cleanup succeeds
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_RDWR: u32 = 2;
+const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const AT_REMOVEDIR: u32 = 0x200;
+const SEEK_SET: u32 = 0;
+const SEEK_CUR: u32 = 1;
+const SEEK_END: u32 = 2;
+const ENOENT: isize = -2;
+const EBADF: isize = -9;
+const EINVAL: isize = -22;
+const ENOSYS: isize = -38;
+
+fn ends_with(s: &[u8], tail: &[u8]) -> bool {
+    s.len() >= tail.len() && &s[s.len() - tail.len()..] == tail
+}
+
+fn shut(fd: isize) -> bool { fd >= 0 && unsafe { linux::close(fd as u32) } == 0 }
+
+// size of a regular file + 1, or 0 if fstat fails or it is not a regular file
+fn size1(fd: isize) -> u64 {
+    if fd < 0 { return 0; }
+    let mut st = [0u8; 144];
+    if linux::fstat(fd as u32, &mut st) != 0 { return 0; }
+    let mode = (st[24] as u32) | ((st[25] as u32) << 8) | ((st[26] as u32) << 16) | ((st[27] as u32) << 24);
+    if mode & 0o170000 != 0o100000 { return 0; }
+    let mut v = 0u64;
+    let mut i = 0;
+    while i < 8 { v |= (st[48 + i] as u64) << (8 * i); i += 1; }
+    1 + v
+}
+
+fn main() {
+    let mut cwd = [0u8; 4096];
+    let got = linux::getcwd(&mut cwd);
+    if got <= 1 || got as usize > 3900 { std::process::exit(1); }
+    let n = got as usize - 1;                             // bytes before the NUL
+    let path = &cwd[..n];
+    let absolute = path[0] == b'/' || (n >= 3 && path[1] == b':' && (path[2] == b'\\' || path[2] == b'/'));
+    let contained = ends_with(path, b"/out/tests/m3") || ends_with(path, b"\\out\\tests\\m3");
+    if !absolute || !contained { std::process::exit(2); } // not the test directory: create nothing
+    let a = 10;
+
+    let parent = b"rattle_m3_lseek_parent\0";
+    if linux::mkdirat(AT_FDCWD, parent, 0o777) != 0 { std::process::exit(3); }   // exists: touch nothing
+    // From here on the parent is ours, and so is the file this run creates inside it.
+    let pfd = linux::openat(AT_FDCWD, parent, O_DIRECTORY | O_CLOEXEC, 0);
+    let p = if pfd >= 0 { pfd as u32 } else { 200 };
+    let ffd = if pfd >= 0 { linux::openat(p, b"f\0", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) } else { -1 };
+    let f_made = ffd >= 0;
+    let fd = if f_made { ffd as u32 } else { 200 };
+    let wrote = f_made && linux::write(fd, b"hello world") == 11;
+    let b = if wrote { 20 } else { 4 };
+
+    let cur0 = linux::lseek(fd, 0, SEEK_CUR);
+    let set0 = linux::lseek(fd, 0, SEEK_SET);
+    let mut buf = [0u8; 5];
+    let r1 = linux::read(fd, &mut buf);
+    let hello = r1 == 5 && &buf == b"hello";
+    let cur5 = linux::lseek(fd, 0, SEEK_CUR);
+    let c = if cur0 == 11 && set0 == 0 && hello && cur5 == 5 { 30 }
+            else if cur0 == ENOSYS { 5 } else if cur0 != 11 { 6 } else if !hello { 7 } else { 8 };
+
+    let end6 = linux::lseek(fd, !4usize, SEEK_END);       // -5 from the end
+    let mut w = [0u8; 5];
+    let r2 = linux::read(fd, &mut w);
+    let world = r2 == 5 && &w == b"world";
+    let set3 = linux::lseek(fd, 3, SEEK_SET);
+    let cur_plus = linux::lseek(fd, 2, SEEK_CUR);
+    let d = if end6 == 6 && world && set3 == 3 && cur_plus == 5 { 40 }
+            else if end6 == ENOSYS { 9 } else if end6 != 6 { 11 } else if !world { 12 } else { 13 };
+
+    let t4 = linux::ftruncate(fd, 4);
+    let s4 = size1(ffd);
+    let kept5 = linux::lseek(fd, 0, SEEK_CUR);
+    let end4 = linux::lseek(fd, 0, SEEK_END);
+    let t8 = linux::ftruncate(fd, 8);
+    let s8 = size1(ffd);
+    let at4 = linux::lseek(fd, 4, SEEK_SET);
+    let mut z = [9u8; 4];
+    let r3 = linux::read(fd, &mut z);
+    let zeros = r3 == 4 && z[0] == 0 && z[1] == 0 && z[2] == 0 && z[3] == 0;
+    let e = if t4 == 0 && s4 == 5 && kept5 == 5 && end4 == 4 && t8 == 0 && s8 == 9 && at4 == 4 && zeros { 50 }
+            else if t4 == ENOSYS { 14 } else if t4 != 0 || s4 != 5 { 15 } else if kept5 != 5 { 16 }
+            else if end4 != 4 { 17 } else if t8 != 0 || s8 != 9 { 18 } else { 19 };
+
+    let at2 = linux::lseek(fd, 2, SEEK_SET);
+    let neg = linux::lseek(fd, !0usize, SEEK_SET);        // -1
+    let still2 = linux::lseek(fd, 0, SEEK_CUR);
+    let bad_whence = linux::lseek(fd, 0, 7);
+    let bad_seek = linux::lseek(200, 0, SEEK_SET);
+    let bad_trunc = linux::ftruncate(200, 0);
+    let rfd = if f_made { linux::openat(p, b"f\0", O_CLOEXEC, 0) } else { -1 };
+    let ro_trunc = if rfd >= 0 { linux::ftruncate(rfd as u32, 0) } else { 0 };
+    let ro_size = size1(ffd);
+    let r_closed = shut(rfd);
+    let errs = at2 == 2 && neg == EINVAL && still2 == 2 && bad_whence == EINVAL && bad_seek == EBADF
+        && bad_trunc == EBADF && rfd >= 0 && ro_trunc == EINVAL && ro_size == 9 && r_closed;
+
+    // Removal one object at a time, only what this run created.
+    let f_closed = shut(ffd);
+    let f_gone = f_made && linux::unlinkat(p, b"f\0", 0) == 0;
+    let f_left = f_made && !f_gone && linux::unlinkat(AT_FDCWD, b"rattle_m3_lseek_parent/f\0", 0) != 0;
+    let p_closed = shut(pfd);
+    let parent_gone = linux::unlinkat(AT_FDCWD, parent, AT_REMOVEDIR) == 0
+        && linux::openat(AT_FDCWD, parent, O_DIRECTORY | O_CLOEXEC, 0) == ENOENT;
+    let clean = !f_left && parent_gone;
+    let f = if errs && f_closed && f_gone && p_closed && clean { 60 }
+            else if !clean { 21 } else if neg != EINVAL || still2 != 2 { 22 } else if bad_whence != EINVAL { 23 }
+            else if bad_seek != EBADF || bad_trunc != EBADF { 24 } else if ro_trunc != EINVAL || ro_size != 9 { 25 }
+            else { 26 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

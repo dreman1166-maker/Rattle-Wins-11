@@ -1,0 +1,116 @@
+// M3 targeted regression: ftruncate through an O_APPEND descriptor (Linux semantics: an O_APPEND
+// descriptor is open for writing, so ftruncate works, and later writes still go to the new end).
+// Containment first: the working directory must be an absolute path ending in out/tests/m3 (the
+// runner's test directory), or nothing is created. The program makes its own parent directory
+// (mkdirat refuses an existing name, which is then left untouched) and one file inside it
+// (O_CREAT | O_EXCL), and removes only those, one at a time: the file through the parent
+// descriptor, else by its AT_FDCWD-relative name, then the parent with AT_REMOVEDIR, which fails
+// on a non-empty directory. Sizes and contents are read through a separate read-only descriptor R.
+// No path is printed. Cases:
+//   a  getcwd is absolute and ends in out/tests/m3
+//   b  the parent and "f" (O_RDWR | O_CREAT | O_EXCL) are created, "hello world" is written,
+//      A = O_WRONLY | O_APPEND, B = O_RDWR | O_APPEND and R = O_RDONLY descriptors of "f" open
+//   c  ftruncate(A, 4) succeeds and the size is 4
+//   d  write(A, "XY") is 2 and lands at the new end: size 6, contents "hellXY"
+//   e  ftruncate(B, 10) succeeds: size 10, bytes 6..10 are zero
+//   f  fstat(A) succeeds and says a regular file of size 10; then cleanup succeeds
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_WRONLY: u32 = 1;
+const O_RDWR: u32 = 2;
+const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
+const O_APPEND: u32 = 0o2000;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const AT_REMOVEDIR: u32 = 0x200;
+const SEEK_SET: u32 = 0;
+const ENOENT: isize = -2;
+const EINVAL: isize = -22;
+const ENOSYS: isize = -38;
+
+fn ends_with(s: &[u8], tail: &[u8]) -> bool {
+    s.len() >= tail.len() && &s[s.len() - tail.len()..] == tail
+}
+
+fn shut(fd: isize) -> bool { fd >= 0 && unsafe { linux::close(fd as u32) } == 0 }
+
+// size of a regular file + 1, or 0 if fstat fails or it is not a regular file
+fn size1(fd: isize) -> u64 {
+    if fd < 0 { return 0; }
+    let mut st = [0u8; 144];
+    if linux::fstat(fd as u32, &mut st) != 0 { return 0; }
+    let mode = (st[24] as u32) | ((st[25] as u32) << 8) | ((st[26] as u32) << 16) | ((st[27] as u32) << 24);
+    if mode & 0o170000 != 0o100000 { return 0; }
+    let mut v = 0u64;
+    let mut i = 0;
+    while i < 8 { v |= (st[48 + i] as u64) << (8 * i); i += 1; }
+    1 + v
+}
+
+fn main() {
+    let mut cwd = [0u8; 4096];
+    let got = linux::getcwd(&mut cwd);
+    if got <= 1 || got as usize > 3900 { std::process::exit(1); }
+    let n = got as usize - 1;                             // bytes before the NUL
+    let path = &cwd[..n];
+    let absolute = path[0] == b'/' || (n >= 3 && path[1] == b':' && (path[2] == b'\\' || path[2] == b'/'));
+    let contained = ends_with(path, b"/out/tests/m3") || ends_with(path, b"\\out\\tests\\m3");
+    if !absolute || !contained { std::process::exit(2); } // not the test directory: create nothing
+    let a = 10;
+
+    let parent = b"rattle_m3_ftrunc_append_parent\0";
+    if linux::mkdirat(AT_FDCWD, parent, 0o777) != 0 { std::process::exit(3); }   // exists: touch nothing
+    // From here on the parent is ours, and so is the file this run creates inside it.
+    let pfd = linux::openat(AT_FDCWD, parent, O_DIRECTORY | O_CLOEXEC, 0);
+    let p = if pfd >= 0 { pfd as u32 } else { 200 };
+    let ffd = if pfd >= 0 { linux::openat(p, b"f\0", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) } else { -1 };
+    let f_made = ffd >= 0;
+    let wrote = f_made && linux::write(ffd as u32, b"hello world") == 11;
+    let f_closed = shut(ffd);
+    let afd = if f_made { linux::openat(p, b"f\0", O_WRONLY | O_APPEND | O_CLOEXEC, 0) } else { -1 };
+    let bfd = if f_made { linux::openat(p, b"f\0", O_RDWR | O_APPEND | O_CLOEXEC, 0) } else { -1 };
+    let rfd = if f_made { linux::openat(p, b"f\0", O_CLOEXEC, 0) } else { -1 };
+    let b = if wrote && f_closed && afd >= 0 && bfd >= 0 && rfd >= 0 { 20 } else { 4 };
+
+    let t4 = if afd >= 0 { linux::ftruncate(afd as u32, 4) } else { 1 };
+    let s4 = size1(rfd);
+    let c = if t4 == 0 && s4 == 5 { 30 } else if t4 == EINVAL { 5 } else if t4 == ENOSYS { 6 } else if t4 != 0 { 7 } else { 8 };
+
+    let w2 = if afd >= 0 { linux::write(afd as u32, b"XY") } else { 0 };
+    let s6 = size1(rfd);
+    let mut buf = [0u8; 6];
+    let at0 = if rfd >= 0 { linux::lseek(rfd as u32, 0, SEEK_SET) } else { 1 };
+    let r6 = if rfd >= 0 { linux::read(rfd as u32, &mut buf) } else { 0 };
+    let text = at0 == 0 && r6 == 6 && &buf == b"hellXY";
+    let d = if w2 == 2 && s6 == 7 && text { 40 } else if w2 != 2 { 9 } else if s6 == 14 { 11 } else if s6 != 7 { 12 } else { 13 };
+
+    let t10 = if bfd >= 0 { linux::ftruncate(bfd as u32, 10) } else { 1 };
+    let s10 = size1(rfd);
+    let mut z = [9u8; 4];
+    let at6 = if rfd >= 0 { linux::lseek(rfd as u32, 6, SEEK_SET) } else { 1 };
+    let r4 = if rfd >= 0 { linux::read(rfd as u32, &mut z) } else { 0 };
+    let zeros = at6 == 6 && r4 == 4 && z[0] == 0 && z[1] == 0 && z[2] == 0 && z[3] == 0;
+    let e = if t10 == 0 && s10 == 11 && zeros { 50 } else if t10 == EINVAL { 14 } else if t10 != 0 { 15 }
+            else if s10 != 11 { 16 } else { 17 };
+
+    let sa = size1(afd);
+
+    // Removal one object at a time, only what this run created.
+    let a_closed = shut(afd);                             // each closed on its own: no short circuit
+    let b_closed = shut(bfd);
+    let r_closed = shut(rfd);
+    let closed = a_closed && b_closed && r_closed;
+    let f_gone = f_made && linux::unlinkat(p, b"f\0", 0) == 0;
+    let f_left = f_made && !f_gone && linux::unlinkat(AT_FDCWD, b"rattle_m3_ftrunc_append_parent/f\0", 0) != 0;
+    let p_closed = shut(pfd);
+    let parent_gone = linux::unlinkat(AT_FDCWD, parent, AT_REMOVEDIR) == 0
+        && linux::openat(AT_FDCWD, parent, O_DIRECTORY | O_CLOEXEC, 0) == ENOENT;
+    let clean = !f_left && parent_gone;
+    let f = if sa == 11 && closed && f_gone && p_closed && clean { 60 }
+            else if !clean { 18 } else if sa == 0 { 19 } else if sa != 11 { 21 } else { 22 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

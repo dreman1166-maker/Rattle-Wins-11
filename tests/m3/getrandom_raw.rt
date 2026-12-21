@@ -1,0 +1,48 @@
+// M3 targeted regression (syscall coverage): getrandom through the raw std::os::linux wrapper.
+// std's HashMap and HashSet build their RandomState from two getrandom calls and abort on any
+// result other than 8 bytes (or EINTR), so the host compiler's default-hashed maps need it. Only
+// memory buffers are filled: nothing is created, changed or printed. Cases:
+//   a  getrandom(8 bytes, 0) is 8
+//   b  getrandom(32 bytes, 0) is 32 and the bytes are not all zero (chance 2^-256)
+//   c  a second 32-byte draw is 32 and differs from the first (chance 2^-256)
+//   d  getrandom(300 bytes, GRND_NONBLOCK) is 300
+//   e  getrandom(16 bytes, GRND_INSECURE) is 16
+//   f  getrandom(8 bytes, 0x80) is EINVAL (an unknown flag)
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const GRND_NONBLOCK: u32 = 1;
+const GRND_INSECURE: u32 = 4;
+const EINVAL: isize = -22;
+const ENOSYS: isize = -38;
+
+fn main() {
+    let mut k = [0u8; 8];
+    let ra = linux::getrandom(&mut k, 0);
+    let a = if ra == 8 { 10 } else if ra == ENOSYS { 1 } else { 2 };
+
+    let mut x = [0u8; 32];
+    let rb = linux::getrandom(&mut x, 0);
+    let mut nonzero = false;
+    let mut i = 0;
+    while i < 32 { if x[i] != 0 { nonzero = true; } i += 1; }
+    let b = if rb == 32 && nonzero { 20 } else if rb == ENOSYS { 3 } else { 4 };
+
+    let mut y = [0u8; 32];
+    let rc = linux::getrandom(&mut y, 0);
+    let c = if rc == 32 && x != y { 30 } else if rc == ENOSYS { 5 } else { 6 };
+
+    let mut big = [0u8; 300];
+    let rd = linux::getrandom(&mut big, GRND_NONBLOCK);
+    let d = if rd == 300 { 40 } else if rd == ENOSYS { 7 } else { 8 };
+
+    let mut s = [0u8; 16];
+    let re = linux::getrandom(&mut s, GRND_INSECURE);
+    let e = if re == 16 { 50 } else if re == ENOSYS { 9 } else { 11 };
+
+    let mut t = [0u8; 8];
+    let rf = linux::getrandom(&mut t, 0x80);
+    let f = if rf == EINVAL { 60 } else if rf == ENOSYS { 12 } else { 13 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

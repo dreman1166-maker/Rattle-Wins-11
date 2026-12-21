@@ -32,6 +32,8 @@ __declspec(dllimport) BOOL __stdcall GetFileInformationByHandleEx(HANDLE h, DWOR
 __declspec(dllimport) HANDLE __stdcall ReOpenFile(HANDLE h, DWORD access, DWORD share, DWORD flags);
 __declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned int codepage, DWORD flags, const char* s, int n,
                                                         uint16_t* w, int wn);
+__declspec(dllimport) void* __stdcall LoadLibraryExW(const uint16_t* name, HANDLE file, DWORD flags);
+__declspec(dllimport) void* __stdcall GetProcAddress(void* module, const char* name);
 __declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned int codepage, DWORD flags, const uint16_t* w, int wn,
                                                         char* s, int n, const char* def, int* used);
 __declspec(dllimport) DWORD __stdcall GetCurrentDirectoryW(DWORD n, uint16_t* buf);
@@ -911,6 +913,29 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     rt_fd_append_w[fd] = (f & 02000) && acc != 0;
     rt_fd_dirpos[fd] = 0;
     rt_scalar(d, fd);
+}
+/* getrandom(buffer, size, flags) -> bytes filled, from the system RNG: ProcessPrng in
+   bcryptprimitives.dll (Windows 10+), loaded once from System32 through kernel32, so the build
+   stays kernel32-only; once loaded it cannot fail and never blocks, so GRND_NONBLOCK 1,
+   GRND_RANDOM 2 and GRND_INSECURE 4 all draw from it. Another flag bit, or RANDOM with INSECURE,
+   is EINVAL, as on Linux. A request is capped at MAX_RW_COUNT (0x7ffff000), as Linux caps it. If
+   the DLL or its entry is missing the call is ENOSYS: no bytes are made up. */
+typedef BOOL (__stdcall* rt_prng_fn)(uint8_t* buf, uint64_t n);
+static rt_prng_fn rt_prng;
+static void rt_sys_getrandom(rv_t* d, const rv_t* buf, const rv_t* size, const rv_t* flags) {
+    static const uint16_t dll[] = {'b','c','r','y','p','t','p','r','i','m','i','t','i','v','e','s','.','d','l','l',0};
+    uint64_t n = rt_get_bits(size);
+    uint32_t f = (uint32_t)rt_get_bits(flags);
+    void* m;
+    if ((f & ~7u) || (f & 6u) == 6u) { rt_fail(d, 22); return; }
+    if (!rt_prng) {
+        m = LoadLibraryExW(dll, 0, 0x800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
+        if (m) rt_prng = (rt_prng_fn)GetProcAddress(m, "ProcessPrng");
+        if (!rt_prng) { rt_fail(d, 38); return; }
+    }
+    if (n > 0x7ffff000ULL) n = 0x7ffff000ULL;
+    if (n) rt_prng((uint8_t*)(uintptr_t)rt_ptr(buf), n);
+    rt_scalar(d, n);
 }
 /* read(fd, buffer, size) -> bytes read, 0 at the end (a broken pipe is an end too) */
 static void rt_sys_read(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* size) {

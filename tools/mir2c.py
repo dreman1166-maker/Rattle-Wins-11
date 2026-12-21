@@ -913,6 +913,17 @@ class Gen:
                 b = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
                 opn = {'OverflowingAdd': 'OP_ADD', 'OverflowingSub': 'OP_SUB', 'OverflowingMul': 'OP_MUL'}[intr[1]]
                 self.emit('rt_overflowing(&l%d, %s, %d, %d, %s, %s);' % (dst, opn, bits or 64, 1 if signed else 0, a, b), ind)
+            elif intr[0] == 'Select' and len(intr) == 2:
+                # select(condition, if_true, if_false) -> T, branch-free upstream; the
+                # interpreter's denotation gives the first value if the condition holds, else the
+                # second. Scalars, bool and pointers only: the chosen value is copied whole.
+                cls, bits, _ = ty_info(intr[1], gterms)
+                if cls not in ('1', '2', '4', '8', 'b', 'p') or len(args) != 3 or ltypes[dst][0] != cls:
+                    raise Unsupported('intrinsic %r: %d operands into a %r local' % (intr, len(args), ltypes[dst][0]))
+                c = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                a = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
+                b = self.operand_expr_setup(args[2], ltypes, gterms, ind, 8)
+                self.emit('l%d = *(rt_get_bits(%s) ? %s : %s);' % (dst, c, a, b), ind)
             elif intr[0] == 'Addr':
                 # the address of a pointer, as a usize
                 p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)

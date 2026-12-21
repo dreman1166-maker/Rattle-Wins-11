@@ -1,0 +1,79 @@
+// M3 targeted regression (mir2c intrinsic coverage): the scalar `select` intrinsic, reached through
+// core::operations::select (core's public `#[intrinsic = "select"]` declaration; a user crate may
+// not declare it). Contract (interpreter denotation): select(c, a, b) is a if c holds, else b,
+// with a and b of one type T. Each type family has its own #[inline(never)] wrapper whose
+// operands are parameters, so the MIR keeps one Select per wrapper; one more wrapper passes a
+// constant first operand, as std's hash table does. Every wrapper is checked with the condition
+// true and false, with operands whose high and sign bits differ. Memory only: nothing is created,
+// changed or printed. Exit 210 if all 30 checks hold, else the number (1-30) of the first failure.
+#![dialect(Rust)]
+
+use core::operations::select;
+
+#[inline(never)] fn sel_u8(c: bool, a: u8, b: u8) -> u8 { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_u16(c: bool, a: u16, b: u16) -> u16 { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_u32(c: bool, a: u32, b: u32) -> u32 { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_u64(c: bool, a: u64, b: u64) -> u64 { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_usize(c: bool, a: usize, b: usize) -> usize { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_i8(c: bool, a: i8, b: i8) -> i8 { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_i16(c: bool, a: i16, b: i16) -> i16 { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_i32(c: bool, a: i32, b: i32) -> i32 { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_i64(c: bool, a: i64, b: i64) -> i64 { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_isize(c: bool, a: isize, b: isize) -> isize { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_bool(c: bool, a: bool, b: bool) -> bool { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_ptr(c: bool, a: *const u8, b: *const u8) -> *const u8 { unsafe { select(c, a, b) } }
+#[inline(never)] fn sel_usize_const(c: bool, b: usize) -> usize { unsafe { select(c, 0, b) } }
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+fn main() {
+    let mut f = 0;
+    let t = true;
+    let e = false;
+
+    check(&mut f, 1, sel_u8(t, 0xa5, 0x3c) == 0xa5);
+    check(&mut f, 2, sel_u8(e, 0xa5, 0x3c) == 0x3c);
+    check(&mut f, 3, sel_u16(t, 0xbeef, 0x1234) == 0xbeef);
+    check(&mut f, 4, sel_u16(e, 0xbeef, 0x1234) == 0x1234);
+    check(&mut f, 5, sel_u32(t, 0xdead_beef, 0x0102_0304) == 0xdead_beef);
+    check(&mut f, 6, sel_u32(e, 0xdead_beef, 0x0102_0304) == 0x0102_0304);
+    check(&mut f, 7, sel_u64(t, 0xffff_0000_1234_5678, 0x0123_4567_89ab_cdef) == 0xffff_0000_1234_5678);
+    check(&mut f, 8, sel_u64(e, 0xffff_0000_1234_5678, 0x0123_4567_89ab_cdef) == 0x0123_4567_89ab_cdef);
+    check(&mut f, 9, sel_usize(t, 0x8000_0000_0000_0001, 7) == 0x8000_0000_0000_0001);
+    check(&mut f, 10, sel_usize(e, 0x8000_0000_0000_0001, 7) == 7);
+
+    check(&mut f, 11, sel_i8(t, -5, 7) as i64 == -5);
+    check(&mut f, 12, sel_i8(e, -5, 7) as i64 == 7);
+    check(&mut f, 13, sel_i16(t, -30000, 12345) as i64 == -30000);
+    check(&mut f, 14, sel_i16(e, -30000, 12345) as i64 == 12345);
+    check(&mut f, 15, sel_i32(t, -2_000_000_000, 1_999_999_999) as i64 == -2_000_000_000);
+    check(&mut f, 16, sel_i32(e, -2_000_000_000, 1_999_999_999) as i64 == 1_999_999_999);
+    check(&mut f, 17, sel_i64(t, -9_000_000_000_000_000_000, 42) == -9_000_000_000_000_000_000);
+    check(&mut f, 18, sel_i64(e, -9_000_000_000_000_000_000, 42) == 42);
+    check(&mut f, 19, sel_isize(t, -1, 1) == -1);
+    check(&mut f, 20, sel_isize(e, -1, 1) == 1);
+
+    check(&mut f, 21, sel_bool(t, false, true) == false);
+    check(&mut f, 22, sel_bool(e, false, true) == true);
+    check(&mut f, 23, sel_bool(t, true, false) == true);
+    check(&mut f, 24, sel_bool(e, true, false) == false);
+
+    let x: u8 = 11;
+    let y: u8 = 22;
+    let p = &x as *const u8;
+    let q = &y as *const u8;
+    let rt = sel_ptr(t, p, q);
+    let rf = sel_ptr(e, p, q);
+    check(&mut f, 25, rt == p && unsafe { *rt } == 11);
+    check(&mut f, 26, rf == q && unsafe { *rf } == 22);
+
+    check(&mut f, 27, sel_usize_const(t, 99) == 0);
+    check(&mut f, 28, sel_usize_const(e, 99) == 99);
+    check(&mut f, 29, sel_usize_const(t, 0x8000_0000_0000_0000) == 0);
+    check(&mut f, 30, sel_usize_const(e, 0x8000_0000_0000_0000) == 0x8000_0000_0000_0000);
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

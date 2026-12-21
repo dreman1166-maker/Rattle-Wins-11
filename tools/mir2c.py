@@ -119,6 +119,7 @@ class Gen:
         self.inst = {}        # instance key (fid, concrete args) -> C function name
         self.syscall_stubs = {}  # system call name -> operand count, for -ENOSYS stubs
         self.pending = []
+        self.census = None  # a list in --census mode: refused functions are recorded, not raised
         alld = list(decls) + LIB_DECLS
         self.lay = LAY.Layouts(LAY.collect_types(alld, M.declaration), LAY.collect_impls(alld, M.declaration))
         self.prog = self.lay.prog
@@ -1106,7 +1107,12 @@ class Gen:
                     while self.pulled_by.get(cur) is not None and len(chain) < 12:
                         cur = self.pulled_by[cur]
                         chain.append(self.funcs[cur[0]][0])
-                    raise Unsupported('%s\n    in %s\n    pulled in by: %s' % (e, name, ' <- '.join(chain) or '(root)'))
+                    if self.census is None:
+                        raise Unsupported('%s\n    in %s\n    pulled in by: %s' % (e, name, ' <- '.join(chain) or '(root)'))
+                    # census: note the refusal and go on; callees reached after the refusal
+                    # point in this body are not walked, so the census is a lower bound
+                    self.census.append({'function': name, 'message': str(e), 'chain': chain})
+                    bodies.append('')
                 bodies.append('')
             ntables = len(self.tables)
             cases = [self.dyn_cases(site) for site in self.dyn_sites]
@@ -1171,7 +1177,35 @@ def rt_size(cls):
     c = cls[0]
     return {'u': 0, 'b': 1, '1': 1, '2': 2, '4': 4}.get(c, 8)
 
+def census_main(mir, libdir, out):
+    """--census: lower everything reachable, collect every refused function instead of stopping
+    at the first, and write a JSON report (no C). Exit 0 once the report is written."""
+    import json, re
+    g = Gen(mir, load_names(libdir))
+    g.census = []
+    fatal = None
+    try:
+        g.generate()
+    except Unsupported as e:          # a refusal outside a function body (statics, tables, main)
+        fatal = str(e)
+    groups = {}
+    for e in g.census:
+        # group by the message with hex ids and numbers folded, so one construct counts once
+        pat = re.sub(r'0x[0-9a-f]+|\b\d+\b', '#', e['message'])
+        grp = groups.setdefault(pat, {'pattern': pat, 'count': 0, 'sample': e})
+        grp['count'] += 1
+    report = {'mir': mir, 'functions_lowered': len(g.inst) - len(g.census),
+              'refused': g.census, 'fatal': fatal,
+              'by_pattern': sorted(groups.values(), key=lambda x: -x['count'])}
+    with open(out, 'w', newline='\n') as f:
+        json.dump(report, f, indent=1)
+    print('mir2c: census of %d refused functions (%d patterns) written to %s%s'
+          % (len(g.census), len(groups), out, '; stopped early: ' + fatal if fatal else ''))
+
 if __name__ == '__main__':
+    if sys.argv[1] == '--census':
+        census_main(sys.argv[2], sys.argv[3], sys.argv[4])
+        sys.exit(0)
     mir, libdir, out = sys.argv[1], sys.argv[2], sys.argv[3]
     try:
         g = Gen(mir, load_names(libdir))

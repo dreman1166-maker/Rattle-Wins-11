@@ -1,0 +1,110 @@
+// M3 targeted regression (host-compiler prerequisite): a default-hashed HashMap<String, u64>
+// lifecycle, as the host compiler uses it (lookups by &str and by &String). Ten keys cover each
+// FoldHasher::mix_bytes length branch: 0, 1, 6, 8 bytes (<= 8), 9 and 16 (9-16), 17 (one 16-byte
+// round), 40 (several rounds), a 13-byte non-ASCII UTF-8 key, and "key-0001"; key i has value
+// i * 10 + 7. Missing probes differ from present keys by one byte or one length. Memory only:
+// nothing is created, changed or printed. Checks:
+//    1  inserting the 10 keys (as String) returns None each time
+//    2  len() is 10
+//    3  get(&String) gives each key's value
+//    4  get(&str) gives each key's value
+//    5  contains_key(&str) holds for the 10 keys; the 5 missing probes give false and get None
+//    6  overwriting keys 2, 5, 8 returns Some(old); len() stays 10; get(&str) sees the new values
+//    7  remove(&str) of key 0 ("") gives Some(7); len() 9; then get None and contains_key false
+//    8  remove(&String) of key 7 (40 bytes) gives Some(77); len() 8; then get None
+//    9  remove of a missing probe gives None; len() stays 8
+//   10  removing key 0 again gives None; len() stays 8
+//   11  re-inserting key 0 returns None; len() 9; get gives the new value 500
+//   12  final sweep: every key has its expected value or is absent (key 7)
+// Exit 210 if all hold, else the number (1-12) of the first failing check.
+#![dialect(Rust)]
+use std::collections::HashMap;
+
+const KEYS: [&str; 10] = [
+    "",
+    "a",
+    "rattle",
+    "abcdefgh",
+    "abcdefghi",
+    "sixteen-bytes-ok",
+    "seventeen-bytes-k",
+    "a-forty-byte-key-for-the-long-loop-path!",
+    "héllo-wörld",
+    "key-0001",
+];
+const MISSING: [&str; 5] = ["key-0002", "abcdefg", "rattlE", "sixteen-bytes-oK", "héllo-wörlD"];
+
+fn value(i: usize) -> u64 { i as u64 * 10 + 7 }
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+fn main() {
+    let mut f = 0;
+    let mut m: HashMap<String, u64> = HashMap::new();
+
+    let mut all_new = true;
+    let mut i = 0;
+    while i < 10 {
+        if m.insert(String::from(KEYS[i]), value(i)).is_some() { all_new = false; }
+        i += 1;
+    }
+    check(&mut f, 1, all_new);
+    check(&mut f, 2, m.len() == 10);
+
+    let mut by_string = true;
+    let mut by_str = true;
+    let mut present = true;
+    let mut i = 0;
+    while i < 10 {
+        let owned = String::from(KEYS[i]);
+        if m.get(&owned) != Some(&value(i)) { by_string = false; }
+        if m.get(KEYS[i]) != Some(&value(i)) { by_str = false; }
+        if !m.contains_key(KEYS[i]) { present = false; }
+        i += 1;
+    }
+    check(&mut f, 3, by_string);
+    check(&mut f, 4, by_str);
+    let mut j = 0;
+    while j < 5 {
+        if m.contains_key(MISSING[j]) || m.get(MISSING[j]).is_some() { present = false; }
+        j += 1;
+    }
+    check(&mut f, 5, present);
+
+    let o2 = m.insert(String::from(KEYS[2]), 1002);
+    let o5 = m.insert(String::from(KEYS[5]), 1005);
+    let o8 = m.insert(String::from(KEYS[8]), 1008);
+    check(&mut f, 6, o2 == Some(27) && o5 == Some(57) && o8 == Some(87) && m.len() == 10
+        && m.get(KEYS[2]) == Some(&1002) && m.get(KEYS[5]) == Some(&1005) && m.get(KEYS[8]) == Some(&1008));
+
+    let r0 = m.remove(KEYS[0]);
+    check(&mut f, 7, r0 == Some(7) && m.len() == 9 && m.get(KEYS[0]).is_none() && !m.contains_key(KEYS[0]));
+
+    let k7 = String::from(KEYS[7]);
+    let r7 = m.remove(&k7);
+    check(&mut f, 8, r7 == Some(77) && m.len() == 8 && m.get(KEYS[7]).is_none());
+
+    let rm = m.remove(MISSING[0]);
+    check(&mut f, 9, rm.is_none() && m.len() == 8);
+
+    let again = m.remove(KEYS[0]);
+    check(&mut f, 10, again.is_none() && m.len() == 8);
+
+    let back = m.insert(String::from(KEYS[0]), 500);
+    check(&mut f, 11, back.is_none() && m.len() == 9 && m.get(KEYS[0]) == Some(&500));
+
+    let mut sweep = true;
+    let mut i = 0;
+    while i < 10 {
+        let want = if i == 0 { Some(500) } else if i == 7 { None }
+            else if i == 2 || i == 5 || i == 8 { Some(1000 + i as u64) } else { Some(value(i)) };
+        if m.get(KEYS[i]).copied() != want { sweep = false; }
+        i += 1;
+    }
+    check(&mut f, 12, sweep);
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

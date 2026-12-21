@@ -913,6 +913,21 @@ class Gen:
                 b = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
                 opn = {'OverflowingAdd': 'OP_ADD', 'OverflowingSub': 'OP_SUB', 'OverflowingMul': 'OP_MUL'}[intr[1]]
                 self.emit('rt_overflowing(&l%d, %s, %d, %d, %s, %s);' % (dst, opn, bits or 64, 1 if signed else 0, a, b), ind)
+            elif intr[0] == 'Wide' and intr[1] == 'WideningMul':
+                # widening_mul(a, b, c, t) -> (low, high) of a*b + c + t (interpreter wide.rt); the
+                # operands' integer type gives the width, as for the overflowing ops. Unsigned
+                # 8/16/32/64-bit with the four operands core declares; signed and 128-bit refused.
+                op0 = args[0]
+                if op0[0] == 'Copy':
+                    cls, bits, signed = ltypes[op0[1]]
+                elif op0[0] == 'Const':
+                    cls, bits, signed = ty_info(op0[1], gterms)
+                else:
+                    raise Unsupported('intrinsic %r operand %r' % (intr, op0))
+                if cls not in ('1', '2', '4', '8') or signed or len(args) != 4:
+                    raise Unsupported('intrinsic %r on %r with %d operands' % (intr, (cls, bits, signed), len(args)))
+                xs = [self.operand_expr_setup(a, ltypes, gterms, ind, 8) for a in args]
+                self.emit('rt_widening_mul(&l%d, %d, %s, %s, %s, %s);' % ((dst, bits or 64) + tuple(xs)), ind)
             elif intr[0] == 'Select' and len(intr) == 2:
                 # select(condition, if_true, if_false) -> T, branch-free upstream; the
                 # interpreter's denotation gives the first value if the condition holds, else the

@@ -1,0 +1,122 @@
+// M3 targeted regression (host-compiler prerequisite): HashMap iteration as the host compiler uses
+// it: `for (k, v) in &map`, keys().copied().collect(), values() loops and maps, keys().all(),
+// values().any(), values_mut(). No order is assumed: every check is a count, a sum or xor compared
+// with values computed without the map, or a "seen exactly once" table indexed by each key's own
+// i. 100 entries: key(i) = i * 1000003 + 7, value i * i + 1, i < 100. Memory only: nothing is
+// created, changed or printed. Checks:
+//    1  iter().count() and len() are 100
+//    2  `for (k, v) in &m` visits each i exactly once, each v is value(i), and m.get(k) is Some(v)
+//    3  over `for (k, v) in &m`: the sum and xor of keys and the sum of values match the expected
+//    4  keys().copied().collect::<Vec<u64>>() has 100 keys, each i exactly once
+//    5  values().map(|v| v * 2) summed is twice the expected value sum
+//    6  keys().all(contains_key) holds; values().any(== value(50)) holds; any(== 0) does not
+//    7  values_mut() adding 1 to each: afterwards get(key(i)) is value(i) + 1 for all i
+//    8  after removing every 10th i (10 keys): iteration visits 90, each remaining i once, no
+//       removed i
+//    9  an empty map's iter().next(), keys().next() and values().next() are None
+// Exit 210 if all hold, else the number (1-9) of the first failing check.
+#![dialect(Rust)]
+use std::collections::HashMap;
+
+const N: u64 = 100;
+
+fn key(i: u64) -> u64 { i * 1000003 + 7 }
+fn value(i: u64) -> u64 { i * i + 1 }
+fn index_of(k: u64) -> u64 { (k - 7) / 1000003 }
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+fn main() {
+    let mut f = 0;
+    let mut m: HashMap<u64, u64> = HashMap::new();
+    let mut want_ksum = 0u64;
+    let mut want_kxor = 0u64;
+    let mut want_vsum = 0u64;
+    let mut i = 0;
+    while i < N {
+        m.insert(key(i), value(i));
+        want_ksum += key(i);
+        want_kxor ^= key(i);
+        want_vsum += value(i);
+        i += 1;
+    }
+
+    check(&mut f, 1, m.iter().count() == 100 && m.len() == 100);
+
+    let mut seen = [0u8; 100];
+    let mut pairs_ok = true;
+    let mut ksum = 0u64;
+    let mut kxor = 0u64;
+    let mut vsum = 0u64;
+    for (k, v) in &m {
+        let ix = index_of(*k);
+        if ix >= N || key(ix) != *k { pairs_ok = false; } else { seen[ix as usize] += 1; }
+        if ix < N && *v != value(ix) { pairs_ok = false; }
+        if m.get(k) != Some(v) { pairs_ok = false; }
+        ksum += *k;
+        kxor ^= *k;
+        vsum += *v;
+    }
+    let mut once = true;
+    let mut j = 0;
+    while j < 100 { if seen[j] != 1 { once = false; } j += 1; }
+    check(&mut f, 2, pairs_ok && once);
+    check(&mut f, 3, ksum == want_ksum && kxor == want_kxor && vsum == want_vsum);
+
+    let keys: Vec<u64> = m.keys().copied().collect();
+    let mut seen_k = [0u8; 100];
+    let mut keys_ok = keys.len() == 100;
+    let mut j = 0;
+    while j < keys.len() {
+        let ix = index_of(keys[j]);
+        if ix >= N || key(ix) != keys[j] { keys_ok = false; } else { seen_k[ix as usize] += 1; }
+        j += 1;
+    }
+    let mut j = 0;
+    while j < 100 { if seen_k[j] != 1 { keys_ok = false; } j += 1; }
+    check(&mut f, 4, keys_ok);
+
+    let mut doubled = 0u64;
+    for d in m.values().map(|v| v * 2) { doubled += d; }
+    check(&mut f, 5, doubled == 2 * want_vsum);
+
+    let all_present = m.keys().all(|k| m.contains_key(k));
+    let has_50 = m.values().any(|v| *v == value(50));
+    let has_0 = m.values().any(|v| *v == 0);
+    check(&mut f, 6, all_present && has_50 && !has_0);
+
+    for v in m.values_mut() { *v += 1; }
+    let mut bumped = true;
+    let mut i = 0;
+    while i < N {
+        if m.get(&key(i)) != Some(&(value(i) + 1)) { bumped = false; }
+        i += 1;
+    }
+    check(&mut f, 7, bumped);
+
+    let mut i = 0;
+    while i < N { m.remove(&key(i)); i += 10; }
+    let mut seen_r = [0u8; 100];
+    let mut visits = 0;
+    for (k, _) in &m {
+        let ix = index_of(*k);
+        if ix < N { seen_r[ix as usize] += 1; }
+        visits += 1;
+    }
+    let mut rest_ok = visits == 90 && m.len() == 90;
+    let mut j = 0;
+    while j < 100 {
+        let want = if j % 10 == 0 { 0 } else { 1 };
+        if seen_r[j] != want { rest_ok = false; }
+        j += 1;
+    }
+    check(&mut f, 8, rest_ok);
+
+    let e: HashMap<u64, u64> = HashMap::new();
+    check(&mut f, 9, e.iter().next().is_none() && e.keys().next().is_none() && e.values().next().is_none());
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

@@ -1,0 +1,92 @@
+// M3 targeted regression (host-compiler prerequisite): a default-hashed HashMap<u64, u64> growing
+// well past its first allocation. 200 distinct keys (i * 1000003 + 17, i < 200) are inserted with
+// value i * 3 + 1. capacity() is public but its exact values are the implementation's, so they are
+// not fixed here; growth is checked by its observable properties. Memory only: nothing is created,
+// changed or printed. Checks:
+//   1  every insert of a new key returns None
+//   2  capacity() >= len() after every insert
+//   3  capacity() never decreases while inserting
+//   4  capacity() grows at least twice after the first insert's allocation
+//   5  len() is 200 after the inserts
+//   6  every inserted key gets its value
+//   7  60 keys never inserted (i = 200..259) get None
+//   8  overwriting every 5th key returns Some(old value), and len() stays 200
+//   9  after the overwrites, every key gets its new or untouched value
+// Exit 210 if all hold, else the number (1-9) of the first failing check.
+#![dialect(Rust)]
+use std::collections::HashMap;
+
+const N: u64 = 200;
+
+fn key(i: u64) -> u64 { i * 1000003 + 17 }
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+fn main() {
+    let mut f = 0;
+    let mut m: HashMap<u64, u64> = HashMap::new();
+
+    let mut all_new = true;
+    let mut cap_covers = true;
+    let mut cap_monotone = true;
+    let mut grows = 0;
+    let mut first_cap = 0;
+    let mut last_cap = 0;
+    let mut i = 0;
+    while i < N {
+        if m.insert(key(i), i * 3 + 1).is_some() { all_new = false; }
+        let c = m.capacity();
+        if c < m.len() { cap_covers = false; }
+        if i == 0 {
+            first_cap = c;
+        } else {
+            if c < last_cap { cap_monotone = false; }
+            if c > last_cap { grows += 1; }
+        }
+        last_cap = c;
+        i += 1;
+    }
+    check(&mut f, 1, all_new);
+    check(&mut f, 2, cap_covers);
+    check(&mut f, 3, cap_monotone);
+    check(&mut f, 4, grows >= 2 && last_cap > first_cap && first_cap > 0);
+    check(&mut f, 5, m.len() == 200);
+
+    let mut found = true;
+    let mut i = 0;
+    while i < N {
+        if m.get(&key(i)) != Some(&(i * 3 + 1)) { found = false; }
+        i += 1;
+    }
+    check(&mut f, 6, found);
+
+    let mut absent = true;
+    let mut i = N;
+    while i < N + 60 {
+        if m.get(&key(i)).is_some() { absent = false; }
+        i += 1;
+    }
+    check(&mut f, 7, absent);
+
+    let mut olds = true;
+    let mut i = 0;
+    while i < N {
+        if m.insert(key(i), i * 3 + 1 + 1000) != Some(i * 3 + 1) { olds = false; }
+        i += 5;
+    }
+    check(&mut f, 8, olds && m.len() == 200);
+
+    let mut after = true;
+    let mut i = 0;
+    while i < N {
+        let want = if i % 5 == 0 { i * 3 + 1 + 1000 } else { i * 3 + 1 };
+        if m.get(&key(i)) != Some(&want) { after = false; }
+        i += 1;
+    }
+    check(&mut f, 9, after);
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

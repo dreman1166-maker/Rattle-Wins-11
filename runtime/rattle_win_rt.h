@@ -442,6 +442,34 @@ static void rt_overflowing(rv_t* d, int op, uint32_t bits, int is_signed, const 
         rt_construct(d, 0, fs, cls, 2, 0);
     }
 }
+/* MIR widening_mul of unsigned w-bit a, b, c, t (w = 8, 16, 32, 64): n = a*b + c + t exactly, as the
+   pair (n mod 2^w, n >> w) (interpreter wide.rt). n <= 2^(2w) - 1, so the high half never wraps:
+   below 64 bits n fits in a uint64_t; at 64 bits _umul128 gives the product and each add carries. */
+unsigned __int64 _umul128(unsigned __int64 a, unsigned __int64 b, unsigned __int64* high);
+#pragma intrinsic(_umul128)
+static void rt_widening_mul(rv_t* d, uint32_t bits, const rv_t* a, const rv_t* b, const rv_t* c, const rv_t* t) {
+    uint64_t m = rt_mask(bits);
+    uint64_t x = rt_get_bits(a) & m, y = rt_get_bits(b) & m, p = rt_get_bits(c) & m, q = rt_get_bits(t) & m;
+    uint64_t lo, hi;
+    rv_t *fs[2], vl, vh;
+    if (bits >= 64) {
+        lo = _umul128(x, y, &hi);
+        lo += p; hi += (lo < p);
+        lo += q; hi += (lo < q);
+    } else {
+        uint64_t n = x * y + p + q;
+        lo = n & m; hi = (n >> bits) & m;
+    }
+    rt_scalar(&vl, lo);
+    rt_scalar(&vh, hi);
+    fs[0] = &vl; fs[1] = &vh;
+    {
+        char cls[3];
+        cls[0] = cls[1] = bits == 8 ? '1' : bits == 16 ? '2' : bits == 32 ? '4' : '8';
+        cls[2] = 0;
+        rt_construct(d, 0, fs, cls, 2, 0);
+    }
+}
 /* ---- M2: statically laid-out aggregates (offsets computed by tools/layout.py) ---- */
 static void rt_tag_write(uint8_t* p, uint32_t size, uint64_t v) { memcpy(p, &v, size); }
 static uint64_t rt_tag_read(const uint8_t* p, uint32_t size) { uint64_t v = 0; memcpy(&v, p, size); return v; }

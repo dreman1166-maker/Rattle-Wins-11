@@ -1,0 +1,123 @@
+// M3 targeted regression (host-compiler prerequisite): a default-hashed HashSet of a derived-Hash
+// newtype shaped like the compiler's ItemId (a struct with one u64 field), the compiler's most
+// common HashSet (HashSet<ItemId>), with its `if !set.insert(x)` dedupe idiom. No iteration, so
+// no order is assumed. 120 ids (hash = i * 1000003 + 5, i < 120) plus ids 0 and u64::MAX; 40
+// never-inserted probes (i = 120..159). Memory only: nothing is created, changed or printed.
+// Checks:
+//    1  inserting the 122 new ids returns true each time
+//    2  len() is 122
+//    3  re-inserting every id returns false; len() stays 122
+//    4  contains(&id) holds for all 122
+//    5  the 40 probes are not contained
+//    6  remove(&id) of every 3rd of the 120 (40 ids) returns true; len() is 82
+//    7  removing those 40 again returns false; len() stays 82
+//    8  after removal: removed ids are absent, the other 82 present
+//    9  re-inserting the 40 returns true; len() is 122 and all 122 are contained
+//   10  dedupe idiom on a new set: 90 inserts of ids (i % 30) count 30 firsts; len() is 30
+// Exit 210 if all hold, else the number (1-10) of the first failing check.
+#![dialect(Rust)]
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ItemId {
+    hash: u64,
+}
+
+const N: u64 = 120;
+
+fn id(i: u64) -> ItemId { ItemId { hash: i * 1000003 + 5 } }
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+fn main() {
+    let mut f = 0;
+    let lo = ItemId { hash: 0 };
+    let hi = ItemId { hash: u64::MAX };
+    let mut s: HashSet<ItemId> = HashSet::new();
+
+    let mut all_new = s.insert(lo) && s.insert(hi);
+    let mut i = 0;
+    while i < N {
+        if !s.insert(id(i)) { all_new = false; }
+        i += 1;
+    }
+    check(&mut f, 1, all_new);
+    check(&mut f, 2, s.len() == 122);
+
+    let mut dup = !s.insert(lo) && !s.insert(hi);
+    let mut i = 0;
+    while i < N {
+        if s.insert(id(i)) { dup = false; }
+        i += 1;
+    }
+    check(&mut f, 3, dup && s.len() == 122);
+
+    let mut has = s.contains(&lo) && s.contains(&hi);
+    let mut i = 0;
+    while i < N {
+        if !s.contains(&id(i)) { has = false; }
+        i += 1;
+    }
+    check(&mut f, 4, has);
+
+    let mut absent = true;
+    let mut i = N;
+    while i < N + 40 {
+        if s.contains(&id(i)) { absent = false; }
+        i += 1;
+    }
+    check(&mut f, 5, absent);
+
+    let mut removed = true;
+    let mut i = 0;
+    while i < N {
+        if !s.remove(&id(i)) { removed = false; }
+        i += 3;
+    }
+    check(&mut f, 6, removed && s.len() == 82);
+
+    let mut again = true;
+    let mut i = 0;
+    while i < N {
+        if s.remove(&id(i)) { again = false; }
+        i += 3;
+    }
+    check(&mut f, 7, again && s.len() == 82);
+
+    let mut split = s.contains(&lo) && s.contains(&hi);
+    let mut i = 0;
+    while i < N {
+        if s.contains(&id(i)) != (i % 3 != 0) { split = false; }
+        i += 1;
+    }
+    check(&mut f, 8, split);
+
+    let mut back = true;
+    let mut i = 0;
+    while i < N {
+        if !s.insert(id(i)) { back = false; }
+        i += 3;
+    }
+    let mut full = s.len() == 122 && s.contains(&lo) && s.contains(&hi);
+    let mut i = 0;
+    while i < N {
+        if !s.contains(&id(i)) { full = false; }
+        i += 1;
+    }
+    check(&mut f, 9, back && full);
+
+    let mut seen: HashSet<ItemId> = HashSet::new();
+    let mut firsts = 0;
+    let mut i = 0;
+    while i < 90 {
+        if !seen.insert(id(i % 30)) { i += 1; continue; }
+        firsts += 1;
+        i += 1;
+    }
+    check(&mut f, 10, firsts == 30 && seen.len() == 30);
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

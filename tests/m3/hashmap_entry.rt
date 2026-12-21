@@ -1,0 +1,108 @@
+// M3 targeted regression (host-compiler prerequisite): the HashMap entry idioms the host compiler
+// uses: grouping (entry(k).or_insert(Vec::new()).push(x)), counting (*entry(k).or_insert(0) += 1),
+// numbering (*entry(k).or_insert(next)) and or_default(). Assertions use get() and len() only;
+// the only order checked is inside one Vec (push order), never the map's. Memory only: nothing is
+// created, changed or printed. Checks:
+//    1  grouping 0..60 by i % 7: len() is 7
+//    2  groups 0-3 hold 9 items, groups 4-6 hold 8
+//    3  group k holds k, k+7, k+14, ... in push order
+//    4  entry on an existing group with or_insert(Vec::new()) returns that group (9 items) and
+//       does not add a key; entry on a new key 100 adds an empty group: len() 8
+//    5  counting 0..53 by i % 5: len() 5; counts 11, 11, 11, 10, 10
+//    6  numbering keys 50 20 50 70 20 90 70 50 gives 0 1 0 2 1 3 2 0; 4 numbers; len() 4
+//    7  or_default() on Vec values: 3 keys, pushes land in the right Vec
+//    8  or_default() on u64 values: *entry(k).or_default() += 2 twice for one key gives 4
+//    9  get() of keys never passed to entry is None (entry did not create them)
+// Exit 210 if all hold, else the number (1-9) of the first failing check.
+#![dialect(Rust)]
+use std::collections::HashMap;
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+fn main() {
+    let mut f = 0;
+
+    let mut groups: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut i = 0;
+    while i < 60 {
+        groups.entry(i % 7).or_insert(Vec::new()).push(i);
+        i += 1;
+    }
+    check(&mut f, 1, groups.len() == 7);
+
+    let mut sizes = true;
+    let mut order = true;
+    let mut k = 0;
+    while k < 7 {
+        match groups.get(&k) {
+            Some(g) => {
+                let want = if k < 4 { 9 } else { 8 };
+                if g.len() != want { sizes = false; }
+                let mut j = 0;
+                while j < g.len() {
+                    if g[j] != k + 7 * j as u64 { order = false; }
+                    j += 1;
+                }
+            }
+            None => { sizes = false; }
+        }
+        k += 1;
+    }
+    check(&mut f, 2, sizes);
+    check(&mut f, 3, order);
+
+    let existing = groups.entry(3).or_insert(Vec::new()).len();
+    let len_after_existing = groups.len();
+    let fresh = groups.entry(100).or_insert(Vec::new()).len();
+    check(&mut f, 4, existing == 9 && len_after_existing == 7 && fresh == 0 && groups.len() == 8);
+
+    let mut counts: HashMap<u64, u64> = HashMap::new();
+    let mut i = 0;
+    while i < 53 {
+        *counts.entry(i % 5).or_insert(0) += 1;
+        i += 1;
+    }
+    check(&mut f, 5, counts.len() == 5
+        && counts.get(&0) == Some(&11) && counts.get(&1) == Some(&11) && counts.get(&2) == Some(&11)
+        && counts.get(&3) == Some(&10) && counts.get(&4) == Some(&10));
+
+    let keys: [u64; 8] = [50, 20, 50, 70, 20, 90, 70, 50];
+    let want: [u64; 8] = [0, 1, 0, 2, 1, 3, 2, 0];
+    let mut numbers: HashMap<u64, u64> = HashMap::new();
+    let mut next = 0;
+    let mut numbered = true;
+    let mut i = 0;
+    while i < 8 {
+        let n = *numbers.entry(keys[i]).or_insert(next);
+        if n == next { next += 1; }
+        if n != want[i] { numbered = false; }
+        i += 1;
+    }
+    check(&mut f, 6, numbered && next == 4 && numbers.len() == 4);
+
+    let mut users: HashMap<u64, Vec<u64>> = HashMap::new();
+    users.entry(1).or_default().push(10);
+    users.entry(2).or_default().push(20);
+    users.entry(1).or_default().push(11);
+    users.entry(3).or_default();
+    let u1 = users.get(&1);
+    let u2 = users.get(&2);
+    let u3 = users.get(&3);
+    check(&mut f, 7, users.len() == 3
+        && u1.is_some() && u1.unwrap().len() == 2 && u1.unwrap()[0] == 10 && u1.unwrap()[1] == 11
+        && u2.is_some() && u2.unwrap().len() == 1 && u2.unwrap()[0] == 20
+        && u3.is_some() && u3.unwrap().len() == 0);
+
+    let mut d: HashMap<u64, u64> = HashMap::new();
+    *d.entry(9).or_default() += 2;
+    *d.entry(9).or_default() += 2;
+    check(&mut f, 8, d.len() == 1 && d.get(&9) == Some(&4));
+
+    check(&mut f, 9, groups.get(&7).is_none() && counts.get(&5).is_none()
+        && numbers.get(&60).is_none() && users.get(&4).is_none() && d.get(&8).is_none());
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

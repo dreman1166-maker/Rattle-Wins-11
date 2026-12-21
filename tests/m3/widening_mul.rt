@@ -1,0 +1,92 @@
+// M3 targeted regression (mir2c intrinsic coverage): MIR's widening_mul at u8, u16, u32, u64 and
+// usize, reached through the public uN::carrying_mul_add (4 operands) and uN::carrying_mul (its
+// term is the constant 0). Contract (interpreter wide.rt): n = a*b + c + t exactly; the result is
+// (n mod 2^w, n >> w). std's FoldState hasher uses it at u64 for every default HashMap key; this
+// checks the arithmetic only, not HashMap. Per type (M = 2^w - 1, h = 2^(w/2)): M*M+M+M is (M, M);
+// M*M is (1, M-1); 0 is (0, 0); M*1+1+0 and M*1+0+1 are (0, 1); h*h is (0, 1); M*2 is (M-1, 1);
+// 0x12*3+1+2 is (0x39, 0); carrying_mul(M, M, M) is (0, M). Plus one mixed-bit u32 and one u64
+// case (expected halves computed independently). Each case checks both halves. Memory only:
+// nothing is created, changed or printed. Exit 210 if all 47 checks hold, else the number (1-47)
+// of the first failure.
+#![dialect(Rust)]
+
+#[inline(never)] fn mul_u8(a: u8, b: u8, c: u8, t: u8) -> (u8, u8) { a.carrying_mul_add(b, c, t) }
+#[inline(never)] fn mul_u16(a: u16, b: u16, c: u16, t: u16) -> (u16, u16) { a.carrying_mul_add(b, c, t) }
+#[inline(never)] fn mul_u32(a: u32, b: u32, c: u32, t: u32) -> (u32, u32) { a.carrying_mul_add(b, c, t) }
+#[inline(never)] fn mul_u64(a: u64, b: u64, c: u64, t: u64) -> (u64, u64) { a.carrying_mul_add(b, c, t) }
+#[inline(never)] fn mul_usize(a: usize, b: usize, c: usize, t: usize) -> (usize, usize) { a.carrying_mul_add(b, c, t) }
+#[inline(never)] fn mulc_u8(a: u8, b: u8, c: u8) -> (u8, u8) { a.carrying_mul(b, c) }
+#[inline(never)] fn mulc_u16(a: u16, b: u16, c: u16) -> (u16, u16) { a.carrying_mul(b, c) }
+#[inline(never)] fn mulc_u32(a: u32, b: u32, c: u32) -> (u32, u32) { a.carrying_mul(b, c) }
+#[inline(never)] fn mulc_u64(a: u64, b: u64, c: u64) -> (u64, u64) { a.carrying_mul(b, c) }
+#[inline(never)] fn mulc_usize(a: usize, b: usize, c: usize) -> (usize, usize) { a.carrying_mul(b, c) }
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+fn main() {
+    let mut f = 0;
+
+    let m = u8::MAX;
+    check(&mut f, 1, mul_u8(m, m, m, m) == (m, m));
+    check(&mut f, 2, mul_u8(m, m, 0, 0) == (1, m - 1));
+    check(&mut f, 3, mul_u8(0, 0, 0, 0) == (0, 0));
+    check(&mut f, 4, mul_u8(m, 1, 1, 0) == (0, 1));
+    check(&mut f, 5, mul_u8(m, 1, 0, 1) == (0, 1));
+    check(&mut f, 6, mul_u8(0x10, 0x10, 0, 0) == (0, 1));
+    check(&mut f, 7, mul_u8(m, 2, 0, 0) == (m - 1, 1));
+    check(&mut f, 8, mul_u8(0x12, 3, 1, 2) == (0x39, 0));
+    check(&mut f, 9, mulc_u8(m, m, m) == (0, m));
+
+    let m = u16::MAX;
+    check(&mut f, 10, mul_u16(m, m, m, m) == (m, m));
+    check(&mut f, 11, mul_u16(m, m, 0, 0) == (1, m - 1));
+    check(&mut f, 12, mul_u16(0, 0, 0, 0) == (0, 0));
+    check(&mut f, 13, mul_u16(m, 1, 1, 0) == (0, 1));
+    check(&mut f, 14, mul_u16(m, 1, 0, 1) == (0, 1));
+    check(&mut f, 15, mul_u16(0x100, 0x100, 0, 0) == (0, 1));
+    check(&mut f, 16, mul_u16(m, 2, 0, 0) == (m - 1, 1));
+    check(&mut f, 17, mul_u16(0x12, 3, 1, 2) == (0x39, 0));
+    check(&mut f, 18, mulc_u16(m, m, m) == (0, m));
+
+    let m = u32::MAX;
+    check(&mut f, 19, mul_u32(m, m, m, m) == (m, m));
+    check(&mut f, 20, mul_u32(m, m, 0, 0) == (1, m - 1));
+    check(&mut f, 21, mul_u32(0, 0, 0, 0) == (0, 0));
+    check(&mut f, 22, mul_u32(m, 1, 1, 0) == (0, 1));
+    check(&mut f, 23, mul_u32(m, 1, 0, 1) == (0, 1));
+    check(&mut f, 24, mul_u32(0x1_0000, 0x1_0000, 0, 0) == (0, 1));
+    check(&mut f, 25, mul_u32(m, 2, 0, 0) == (m - 1, 1));
+    check(&mut f, 26, mul_u32(0x12, 3, 1, 2) == (0x39, 0));
+    check(&mut f, 27, mulc_u32(m, m, m) == (0, m));
+
+    let m = u64::MAX;
+    check(&mut f, 28, mul_u64(m, m, m, m) == (m, m));
+    check(&mut f, 29, mul_u64(m, m, 0, 0) == (1, m - 1));
+    check(&mut f, 30, mul_u64(0, 0, 0, 0) == (0, 0));
+    check(&mut f, 31, mul_u64(m, 1, 1, 0) == (0, 1));
+    check(&mut f, 32, mul_u64(m, 1, 0, 1) == (0, 1));
+    check(&mut f, 33, mul_u64(0x1_0000_0000, 0x1_0000_0000, 0, 0) == (0, 1));
+    check(&mut f, 34, mul_u64(m, 2, 0, 0) == (m - 1, 1));
+    check(&mut f, 35, mul_u64(0x12, 3, 1, 2) == (0x39, 0));
+    check(&mut f, 36, mulc_u64(m, m, m) == (0, m));
+
+    let m = usize::MAX;
+    check(&mut f, 37, mul_usize(m, m, m, m) == (m, m));
+    check(&mut f, 38, mul_usize(m, m, 0, 0) == (1, m - 1));
+    check(&mut f, 39, mul_usize(0, 0, 0, 0) == (0, 0));
+    check(&mut f, 40, mul_usize(m, 1, 1, 0) == (0, 1));
+    check(&mut f, 41, mul_usize(m, 1, 0, 1) == (0, 1));
+    check(&mut f, 42, mul_usize(0x1_0000_0000, 0x1_0000_0000, 0, 0) == (0, 1));
+    check(&mut f, 43, mul_usize(m, 2, 0, 0) == (m - 1, 1));
+    check(&mut f, 44, mul_usize(0x12, 3, 1, 2) == (0x39, 0));
+    check(&mut f, 45, mulc_usize(m, m, m) == (0, m));
+
+    check(&mut f, 46, mul_u32(0x89ab_cdef, 0xfedc_ba98, 0xdead_beef, 0x0f0f_0f0f) == (0x9ac2_b9e6, 0x890f_2a51));
+    check(&mut f, 47, mul_u64(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0xdead_beef_cafe_babe, 0x0f0f_0f0f_0f0f_0f0f)
+        == (0x0ff3_a68e_bf6f_56bd, 0x0121_fa00_ad77_d743));
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

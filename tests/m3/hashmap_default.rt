@@ -1,0 +1,33 @@
+// M3 targeted regression (host-compiler prerequisite): a default-hashed std HashMap, new/insert/get
+// only. The default hasher is FoldState (deterministic, no getrandom); insert and get run the
+// hash table's 16-lane tag window. Only memory is used: nothing is created, changed or printed.
+// Cases:
+//   a  insert(1, 100) on a new map is None
+//   b  insert(2, 200) and insert(3, 300) are both None
+//   c  get(&2) is Some(&200)
+//   d  get(&9) is None (a key never inserted)
+//   e  insert(1, 111) returns Some(100), and get(&1) is then Some(&111)
+//   f  len() is 3
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::collections::HashMap;
+
+fn main() {
+    let mut m: HashMap<u64, u64> = HashMap::new();
+
+    let a = if m.insert(1, 100).is_none() { 10 } else { 1 };
+
+    let b2 = m.insert(2, 200).is_none();
+    let b3 = m.insert(3, 300).is_none();
+    let b = if b2 && b3 { 20 } else { 2 };
+
+    let c = if m.get(&2) == Some(&200) { 30 } else { 3 };
+
+    let d = if m.get(&9).is_none() { 40 } else { 4 };
+
+    let old = m.insert(1, 111);
+    let e = if old == Some(100) && m.get(&1) == Some(&111) { 50 } else { 5 };
+
+    let f = if m.len() == 3 { 60 } else { 6 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

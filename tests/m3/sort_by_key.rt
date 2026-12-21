@@ -1,0 +1,105 @@
+// M3 regression guard (not a host blocker): slice::sort_by_key(|it| it.0) on Vec<(u64, u64)>, the
+// host compiler's most common sort shape. Element j of a case is (key_j, j): the payload is a
+// unique index, so after sorting the checks are objective and assume no stability: keys are
+// non-decreasing, every payload 0..n-1 appears exactly once, and each element still carries the
+// key it was given. Memory only: nothing is created, changed or printed. Cases (check number):
+//    1  empty                       2  one element
+//    3  two elements, reversed      4  50 equal keys (all duplicates)
+//    5  64 already sorted           6  64 strictly reversed
+//    7  100 sawtooth keys j % 10    8  257 LCG keys mod 37 (many duplicates)
+//    9  257 LCG keys over the full u64 range, plus keys 0 and u64::MAX
+// Exit 210 if all hold, else the number (1-9) of the first failing case.
+#![dialect(Rust)]
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+// Builds (keys[j], j) for each j, sorts by key, and checks order and the permutation.
+#[inline(never)]
+fn sorted_ok(keys: &Vec<u64>) -> bool {
+    let n = keys.len();
+    let mut v: Vec<(u64, u64)> = Vec::new();
+    let mut j = 0;
+    while j < n {
+        v.push((keys[j], j as u64));
+        j += 1;
+    }
+    v.sort_by_key(|it| it.0);
+    if v.len() != n { return false; }
+    let mut seen: Vec<u8> = Vec::new();
+    let mut j = 0;
+    while j < n { seen.push(0); j += 1; }
+    let mut j = 0;
+    while j < n {
+        let (k, p) = v[j];
+        if j > 0 && v[j - 1].0 > k { return false; }
+        if p >= n as u64 { return false; }
+        if keys[p as usize] != k { return false; }
+        seen[p as usize] += 1;
+        j += 1;
+    }
+    let mut j = 0;
+    while j < n {
+        if seen[j] != 1 { return false; }
+        j += 1;
+    }
+    true
+}
+
+fn lcg(state: &mut u64) -> u64 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *state
+}
+
+fn main() {
+    let mut f = 0;
+
+    let empty: Vec<u64> = Vec::new();
+    check(&mut f, 1, sorted_ok(&empty));
+
+    let mut one: Vec<u64> = Vec::new();
+    one.push(42);
+    check(&mut f, 2, sorted_ok(&one));
+
+    let mut two: Vec<u64> = Vec::new();
+    two.push(5);
+    two.push(3);
+    check(&mut f, 3, sorted_ok(&two));
+
+    let mut same: Vec<u64> = Vec::new();
+    let mut j = 0;
+    while j < 50 { same.push(7); j += 1; }
+    check(&mut f, 4, sorted_ok(&same));
+
+    let mut up: Vec<u64> = Vec::new();
+    let mut j = 0;
+    while j < 64 { up.push(j * 3); j += 1; }
+    check(&mut f, 5, sorted_ok(&up));
+
+    let mut down: Vec<u64> = Vec::new();
+    let mut j = 0;
+    while j < 64 { down.push(1000 - j * 3); j += 1; }
+    check(&mut f, 6, sorted_ok(&down));
+
+    let mut saw: Vec<u64> = Vec::new();
+    let mut j = 0;
+    while j < 100 { saw.push(j % 10); j += 1; }
+    check(&mut f, 7, sorted_ok(&saw));
+
+    let mut s = 12345u64;
+    let mut dup: Vec<u64> = Vec::new();
+    let mut j = 0;
+    while j < 257 { dup.push(lcg(&mut s) % 37); j += 1; }
+    check(&mut f, 8, sorted_ok(&dup));
+
+    let mut wide: Vec<u64> = Vec::new();
+    wide.push(u64::MAX);
+    let mut j = 0;
+    while j < 257 { wide.push(lcg(&mut s)); j += 1; }
+    wide.push(0);
+    check(&mut f, 9, sorted_ok(&wide));
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

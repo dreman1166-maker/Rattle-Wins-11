@@ -867,8 +867,12 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     uint32_t f = (uint32_t)rt_get_bits(flags), acc = f & 3;
     DWORD access, disposition, attrs = 0x80 /* NORMAL */;
     HANDLE h;
-    const uint16_t* w = rt_path(path, size, &err);
+    const uint16_t* w;
     (void)mode;
+    /* O_CREAT | O_DIRECTORY is EINVAL before any path work (Linux 6.4+ build_open_flags), so
+       nothing is created, opened or truncated, whatever the name is or whether it exists. */
+    if ((f & 0200100) == 0200100) { rt_fail(d, 22); return; }
+    w = rt_path(path, size, &err);
     if (!w) { rt_fail(d, err); return; }
     w = rt_at_path(dirfd, w, &err);
     if (!w) { rt_fail(d, err); return; }
@@ -882,9 +886,27 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     else if (f & 0100) disposition = 4;                           /* OPEN_ALWAYS */
     else if (f & 01000) disposition = 5;                          /* TRUNCATE_EXISTING */
     else disposition = 3;                                         /* OPEN_EXISTING */
+    if (f & 0200000) {
+        /* O_DIRECTORY never truncates: Linux checks O_DIRECTORY before O_TRUNC, and a directory
+           has no data. So the open itself is non-destructive (no path check before it to race
+           with); a regular file it reaches is refused below, by its handle, with contents intact. */
+        if (disposition == 5) disposition = 3;                    /* TRUNCATE_EXISTING -> OPEN_EXISTING */
+    }
     if (f & 0200000) attrs |= 0x02000000UL;                       /* O_DIRECTORY: BACKUP_SEMANTICS */
     h = CreateFileW(w, access, 7 /* SHARE_READ|WRITE|DELETE */, 0, disposition, attrs, 0);
     if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    if ((f & 0200000) && !(f & 0100)) {
+        /* O_DIRECTORY without O_CREAT: BACKUP_SEMANTICS opens files too, but Linux gives ENOTDIR
+           for a path that is not a directory. (O_CREAT | O_DIRECTORY was refused above.) */
+        DWORD info[13];
+        if (!GetFileInformationByHandle(h, info)) {
+            DWORD e = GetLastError();
+            CloseHandle(h);
+            rt_fail(d, rt_errno_of(e));
+            return;
+        }
+        if (!(info[0] & 0x10)) { CloseHandle(h); rt_fail(d, 20); return; }   /* ENOTDIR */
+    }
     rt_fds[fd] = h;
     rt_fd_append_w[fd] = (f & 02000) && acc != 0;
     rt_fd_dirpos[fd] = 0;

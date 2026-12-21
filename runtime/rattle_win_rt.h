@@ -288,9 +288,28 @@ static int rt_inexact(int op, uint32_t bits, int is_signed, uint64_t x, uint64_t
     }
 }
 
-static void rt_binary(rv_t* d, int op, int mode_wrap, uint32_t bits, int is_signed, const rv_t* a, const rv_t* b) {
+/* The bound an inexact x op y (Add, Sub or Mul) clamps to under Mode::Saturating (upstream
+   int_result: the exact result clamped to the type). Unsigned: Add and Mul exceed the maximum,
+   Sub falls below 0. Signed: Add and Sub overflow in the direction of x's sign (Add needs both
+   signs equal, Sub needs them to differ); Mul's exact result is negative iff the signs differ. */
+static uint64_t rt_saturated(int op, uint32_t bits, int is_signed, uint64_t x, uint64_t y) {
+    uint64_t m = rt_mask(bits), s = 1ULL << (bits - 1);
+    int negative;
+    if (!is_signed) return op == OP_SUB ? 0 : m;
+    negative = op == OP_MUL ? ((x & s) != 0) != ((y & s) != 0) : (x & s) != 0;
+    return negative ? s : s - 1;                       /* MIN or MAX, as bits */
+}
+
+/* mode: 0 Strict (an inexact result panics), 1 Wrapping, 2 Saturating (Add, Sub and Mul clamp) */
+static void rt_binary(rv_t* d, int op, int mode, uint32_t bits, int is_signed, const rv_t* a, const rv_t* b) {
     uint64_t x = rt_get_bits(a) & rt_mask(bits), y = rt_get_bits(b) & rt_mask(bits), r = 0;
     uint64_t m = rt_mask(bits);
+    int mode_wrap = mode != 0;
+    if (mode == 2 && (op == OP_ADD || op == OP_SUB || op == OP_MUL)) {
+        r = (op == OP_ADD ? x + y : op == OP_SUB ? x - y : x * y) & m;
+        rt_scalar(d, rt_inexact(op, bits, is_signed, x, y, r) ? rt_saturated(op, bits, is_signed, x, y) : r);
+        return;
+    }
     switch (op) {
     case OP_ADD: r = (x + y) & m; if (!mode_wrap) { if (is_signed ? ((rt_sext(x,bits) + rt_sext(y,bits)) != rt_sext(r,bits)) : (r < x)) rt_panic("add overflow"); } break;
     case OP_SUB: r = (x - y) & m; if (!mode_wrap) { if (is_signed ? ((rt_sext(x,bits) - rt_sext(y,bits)) != rt_sext(r,bits)) : (x < y)) rt_panic("sub overflow"); } break;

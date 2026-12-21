@@ -65,6 +65,9 @@ BINOPS = {'Add': 'OP_ADD', 'Sub': 'OP_SUB', 'Mul': 'OP_MUL', 'Div': 'OP_DIV', 'R
           'BitAnd': 'OP_AND', 'BitOr': 'OP_OR', 'BitXor': 'OP_XOR', 'Shl': 'OP_SHL', 'Shr': 'OP_SHR',
           'Eq': 'OP_EQ', 'Ne': 'OP_NE', 'Lt': 'OP_LT', 'Le': 'OP_LE', 'Gt': 'OP_GT', 'Ge': 'OP_GE',
           'Min': 'OP_MIN', 'Max': 'OP_MAX'}
+# rt_binary's mode argument. Saturating clamps Add/Sub/Mul (upstream int_result); anything else
+# (AnyNan, which upstream refuses on integers) keeps the Strict index it had before.
+MODE_INDEX = {'Strict': 0, 'Wrapping': 1, 'Saturating': 2}
 UNOPS_INT = {'Neg': 'OPU_NEG', 'LeadingZeros': 'OPU_CLZ', 'TrailingZeros': 'OPU_CTZ',
              'CountOnes': 'OPU_POPCNT', 'SwapBytes': 'OPU_BSWAP', 'ReverseBits': 'OPU_BITREV'}
 
@@ -485,7 +488,7 @@ class Gen:
                 raise Unsupported('vector lane binary op %s on %r' % (name, rv[2]))
             a = self.lane_operand(rv[3], ctx, ind)
             b = self.lane_operand(rv[4], ctx, ind)
-            self.emit('rt_binary(&%s, %s, %d, %d, %d, %s, %s);' % (out, BINOPS[name], 1 if mode == 'Wrapping' else 0, bits, 1 if signed else 0, a, b), ind)
+            self.emit('rt_binary(&%s, %s, %d, %d, %d, %s, %s);' % (out, BINOPS[name], MODE_INDEX.get(mode, 0), bits, 1 if signed else 0, a, b), ind)
             return
         raise Unsupported('vector lane rvalue %s' % rv[0])
 
@@ -761,7 +764,7 @@ class Gen:
                 pass
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
             b = self.operand_expr_setup(rv[4], ltypes, gterms, ind, 1)
-            self.emit('rt_binary(&l%d, %s, %d, %d, %d, %s, %s);' % (dst, BINOPS[name], 1 if mode == 'Wrapping' else 0, bits or 64, 1 if signed else 0, a, b), ind)
+            self.emit('rt_binary(&l%d, %s, %d, %d, %d, %s, %s);' % (dst, BINOPS[name], MODE_INDEX.get(mode, 0), bits or 64, 1 if signed else 0, a, b), ind)
         elif k == 'Unary':
             op = rv[1]
             opname = op if isinstance(op, str) else op[0]

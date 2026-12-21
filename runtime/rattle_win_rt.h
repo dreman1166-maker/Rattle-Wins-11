@@ -99,13 +99,15 @@ static void rt_set_bits(rv_t* v, uint64_t x) { memcpy(v->b, &x, 8); }
 static uint64_t rt_align_of(char cls);
 static uint64_t rt_size_of(char cls);
 
-/* Scalars: cls is the width code: '1','2','4','8' bytes; 'b' bool; 'u' unit; 'p' pointer. */
+/* Scalars: cls is the width code: '1','2','4','8' bytes, 'X' 16 bytes (u128/i128, two 64-bit
+   halves); 'b' bool; 'u' unit; 'p' pointer. */
 static uint64_t rt_size_of(char cls) {
     switch (cls) {
         case 'u': return 0;
         case 'b': case '1': return 1;
         case '2': return 2;
         case '4': return 4;
+        case 'X': return 16;
         default: return 8;
     }
 }
@@ -477,6 +479,228 @@ static void rt_widening_mul(rv_t* d, uint32_t bits, const rv_t* a, const rv_t* b
         rt_construct(d, 0, fs, cls, 2, 0);
     }
 }
+
+/* ---- M4A: 128-bit integers (u128/i128, class 'X'). MSVC has no __int128, so a value is two
+   64-bit halves, lo then hi, little-endian in rv_t.b[0..16) (its 16-byte layout). Every operation
+   works on the unsigned halves: no signed C arithmetic (no C UB), no shift by >= 64. Semantics are
+   upstream int_binary / int_unary / casts (docs/upstream/interpreter-semantics.md section 6): the
+   exact result, then the mode (Strict: an inexact result panics; Wrapping; Saturating clamps). */
+typedef struct { uint64_t lo, hi; } rt_w128;
+static rt_w128 rt_w(uint64_t lo, uint64_t hi) { rt_w128 r; r.lo = lo; r.hi = hi; return r; }
+static rt_w128 rt_get128(const rv_t* v) { rt_w128 r; memcpy(&r.lo, v->b, 8); memcpy(&r.hi, v->b + 8, 8); return r; }
+static void rt_put128(rv_t* d, rt_w128 x) { memset(d, 0, sizeof *d); memcpy(d->b, &x.lo, 8); memcpy(d->b + 8, &x.hi, 8); }
+/* a 128-bit constant (mir2c: Constant/WideConstant of an Int(U128)/Int(I128) type) */
+static void rt_scalar128(rv_t* d, uint64_t lo, uint64_t hi) { rt_put128(d, rt_w(lo, hi)); }
+/* an integer of any width (1..128 bits) as its mathematical value in 128 bits: zero- or
+   sign-extended from its own width (the sign bit is tested, never a signed C conversion) */
+static rt_w128 rt_get_wide(const rv_t* v, uint32_t bits, int is_signed) {
+    uint64_t x;
+    if (bits >= 128) return rt_get128(v);
+    x = rt_get_bits(v) & rt_mask(bits);
+    if (is_signed && ((x >> (bits - 1)) & 1)) return rt_w(x | ~rt_mask(bits), ~0ULL);
+    return rt_w(x, 0);
+}
+#define RT_W_SIGN 0x8000000000000000ULL
+static int rt_w_neg_p(rt_w128 a) { return (a.hi >> 63) != 0; }
+static int rt_w_eq(rt_w128 a, rt_w128 b) { return a.lo == b.lo && a.hi == b.hi; }
+static int rt_w_ult(rt_w128 a, rt_w128 b) { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo); }
+/* signed less-than: flipping both sign bits maps the signed order onto the unsigned order */
+static int rt_w_slt(rt_w128 a, rt_w128 b) { return rt_w_ult(rt_w(a.lo, a.hi ^ RT_W_SIGN), rt_w(b.lo, b.hi ^ RT_W_SIGN)); }
+static int rt_w_lt(rt_w128 a, rt_w128 b, int is_signed) { return is_signed ? rt_w_slt(a, b) : rt_w_ult(a, b); }
+static rt_w128 rt_w_add(rt_w128 a, rt_w128 b) { uint64_t lo = a.lo + b.lo; return rt_w(lo, a.hi + b.hi + (lo < a.lo)); }
+static rt_w128 rt_w_sub(rt_w128 a, rt_w128 b) { return rt_w(a.lo - b.lo, a.hi - b.hi - (a.lo < b.lo)); }
+static rt_w128 rt_w_neg(rt_w128 a) { return rt_w_sub(rt_w(0, 0), a); }
+static rt_w128 rt_w_abs(rt_w128 a) { return rt_w_neg_p(a) ? rt_w_neg(a) : a; }   /* magnitude; MIN -> 2^127 */
+/* shifts by n in 0..127 (callers reduce or check the amount first) */
+static rt_w128 rt_w_shl(rt_w128 a, uint32_t n) {
+    if (n == 0) return a;
+    if (n < 64) return rt_w(a.lo << n, (a.hi << n) | (a.lo >> (64 - n)));
+    return rt_w(0, a.lo << (n - 64));
+}
+static rt_w128 rt_w_lshr(rt_w128 a, uint32_t n) {
+    if (n == 0) return a;
+    if (n < 64) return rt_w((a.lo >> n) | (a.hi << (64 - n)), a.hi >> n);
+    return rt_w(a.hi >> (n - 64), 0);
+}
+/* arithmetic shift right = floor(a / 2^n): for a negative value, ~(~a >> n) */
+static rt_w128 rt_w_ashr(rt_w128 a, uint32_t n) {
+    rt_w128 r;
+    if (!rt_w_neg_p(a)) return rt_w_lshr(a, n);
+    r = rt_w_lshr(rt_w(~a.lo, ~a.hi), n);
+    return rt_w(~r.lo, ~r.hi);
+}
+/* the exact 256-bit product of two unsigned 128-bit values, p[0] least significant */
+static void rt_w_mul256(rt_w128 a, rt_w128 b, uint64_t p[4]) {
+    uint64_t h00, h01, h10, h11, l00, l01, l10, l11, t, c1, c2;
+    l00 = _umul128(a.lo, b.lo, &h00);
+    l01 = _umul128(a.lo, b.hi, &h01);
+    l10 = _umul128(a.hi, b.lo, &h10);
+    l11 = _umul128(a.hi, b.hi, &h11);
+    p[0] = l00;
+    t = h00 + l01; c1 = t < l01; t += l10; c1 += t < l10; p[1] = t;
+    t = h01 + h10; c2 = t < h10; t += l11; c2 += t < l11; t += c1; c2 += t < c1; p[2] = t;
+    p[3] = h11 + c2;   /* the product is below 2^256: no carry out */
+}
+/* unsigned n / d and n % d, d != 0: restoring long division over the dividend's bits. The partial
+   remainder r < d before each step, so 2r + 1 may need 129 bits: the bit shifted out of r is kept
+   in `top`, and then r >= d holds, and r - d (mod 2^128) is the true difference. */
+static void rt_w_udivmod(rt_w128 n, rt_w128 d, rt_w128* q, rt_w128* r) {
+    rt_w128 qq = rt_w(0, 0), rr = rt_w(0, 0);
+    int i;
+    if (n.hi == 0 && d.hi == 0) { *q = rt_w(n.lo / d.lo, 0); *r = rt_w(n.lo % d.lo, 0); return; }
+    if (rt_w_ult(n, d)) { *q = rt_w(0, 0); *r = n; return; }
+    for (i = 127; i >= 0; i--) {
+        uint64_t top = rr.hi >> 63;
+        uint64_t bit = i >= 64 ? (n.hi >> (i - 64)) & 1 : (n.lo >> i) & 1;
+        rr = rt_w(rr.lo << 1 | bit, rr.hi << 1 | rr.lo >> 63);
+        if (top || !rt_w_ult(rr, d)) {
+            rr = rt_w_sub(rr, d);
+            if (i >= 64) qq.hi |= 1ULL << (i - 64); else qq.lo |= 1ULL << i;
+        }
+    }
+    *q = qq; *r = rr;
+}
+static uint32_t rt_clz64(uint64_t x) { uint32_t n = 0; if (!x) return 64; while (!(x >> 63)) { x <<= 1; n++; } return n; }
+static uint32_t rt_ctz64(uint64_t x) { uint32_t n = 0; if (!x) return 64; while (!(x & 1)) { x >>= 1; n++; } return n; }
+static uint32_t rt_pop64(uint64_t x) { uint32_t n = 0; while (x) { n += (uint32_t)(x & 1); x >>= 1; } return n; }
+static uint64_t rt_bswap64(uint64_t x) { uint64_t r = 0; int i; for (i = 0; i < 8; i++) r |= ((x >> (8 * i)) & 0xff) << (56 - 8 * i); return r; }
+static uint64_t rt_brev64(uint64_t x) { uint64_t r = 0; int i; for (i = 0; i < 64; i++) r |= ((x >> i) & 1) << (63 - i); return r; }
+
+/* Whether x op y (Add, Sub or Mul on 128-bit operands) is inexact in the type; r is the wrapped
+   result. Signed Mul compares the exact product of the magnitudes with the type's bound (2^127 if
+   the signs differ, else 2^127 - 1). */
+static int rt_inexact128(int op, int is_signed, rt_w128 x, rt_w128 y, rt_w128 r) {
+    if (op == OP_ADD) return is_signed ? (((x.hi ^ r.hi) & (y.hi ^ r.hi)) >> 63) != 0 : rt_w_ult(r, x);
+    if (op == OP_SUB) return is_signed ? (((x.hi ^ y.hi) & (x.hi ^ r.hi)) >> 63) != 0 : rt_w_ult(x, y);
+    {
+        uint64_t p[4];
+        if (!is_signed) { rt_w_mul256(x, y, p); return (p[2] | p[3]) != 0; }
+        rt_w_mul256(rt_w_abs(x), rt_w_abs(y), p);
+        if (p[2] | p[3]) return 1;
+        {
+            int negative = rt_w_neg_p(x) != rt_w_neg_p(y);
+            rt_w128 limit = negative ? rt_w(0, RT_W_SIGN) : rt_w(~0ULL, RT_W_SIGN - 1);
+            return rt_w_ult(limit, rt_w(p[0], p[1]));
+        }
+    }
+}
+/* the bound an inexact Add/Sub/Mul clamps to (as rt_saturated, at 128 bits) */
+static rt_w128 rt_saturated128(int op, int is_signed, rt_w128 x, rt_w128 y) {
+    int negative;
+    if (!is_signed) return op == OP_SUB ? rt_w(0, 0) : rt_w(~0ULL, ~0ULL);
+    negative = op == OP_MUL ? rt_w_neg_p(x) != rt_w_neg_p(y) : rt_w_neg_p(x);
+    return negative ? rt_w(0, RT_W_SIGN) : rt_w(~0ULL, RT_W_SIGN - 1);
+}
+static rt_w128 rt_arith128(int op, rt_w128 x, rt_w128 y) {
+    uint64_t p[4];
+    if (op == OP_ADD) return rt_w_add(x, y);
+    if (op == OP_SUB) return rt_w_sub(x, y);
+    rt_w_mul256(x, y, p);   /* two's complement: the low 128 bits are the wrapped product either way */
+    return rt_w(p[0], p[1]);
+}
+
+/* Binary op on 128-bit integers. mode: 0 Strict, 1 Wrapping, 2 Saturating. b is the same type,
+   except for shifts and rotates, whose amount may be any integer type (bbits, bsigned). */
+static void rt_binary128(rv_t* d, int op, int mode, int is_signed, const rv_t* a, const rv_t* b, uint32_t bbits, int bsigned) {
+    rt_w128 x = rt_get128(a), y, r = rt_w(0, 0), q, rem;
+    int nx, ny;
+    if (op == OP_SHL || op == OP_SHR || op == OP_ROTL || op == OP_ROTR) {
+        /* the amount's mathematical value n; reduced = (low 8 bits of n's two's complement) & 127 */
+        rt_w128 n = rt_get_wide(b, bbits, bsigned);
+        uint32_t k = (uint32_t)(n.lo & 0xff) & 127;
+        if (op == OP_SHL || op == OP_SHR) {
+            if (mode == 0 && !rt_w_eq(n, rt_w(k, 0))) rt_panic("shift out of range");  /* Strict: 0 <= n < 128 */
+            if (mode == 2) rt_panic("saturating shift");                                  /* InvalidOperands upstream */
+            r = op == OP_SHL ? rt_w_shl(x, k) : is_signed ? rt_w_ashr(x, k) : rt_w_lshr(x, k);
+        } else if (k == 0) {
+            r = x;
+        } else {
+            rt_w128 hi = rt_w_shl(x, op == OP_ROTL ? k : 128 - k), lo = rt_w_lshr(x, op == OP_ROTL ? 128 - k : k);
+            r = rt_w(hi.lo | lo.lo, hi.hi | lo.hi);
+        }
+        rt_put128(d, r);
+        return;
+    }
+    y = rt_get128(b);
+    switch (op) {
+    case OP_ADD: case OP_SUB: case OP_MUL:
+        r = rt_arith128(op, x, y);
+        if (mode != 1 && rt_inexact128(op, is_signed, x, y, r)) {
+            if (mode == 2) r = rt_saturated128(op, is_signed, x, y);
+            else rt_panic(op == OP_ADD ? "add overflow" : op == OP_SUB ? "sub overflow" : "mul overflow");
+        }
+        break;
+    case OP_DIV: case OP_REM:
+        if (!y.lo && !y.hi) rt_panic("divide by zero");          /* every mode */
+        if (!is_signed) { rt_w_udivmod(x, y, &q, &rem); r = op == OP_DIV ? q : rem; break; }
+        if (rt_w_eq(x, rt_w(0, RT_W_SIGN)) && rt_w_eq(y, rt_w(~0ULL, ~0ULL))) {
+            /* MIN / -1: Strict overflows; Wrapping MIN, Saturating MAX; MIN % -1 is 0 when allowed */
+            if (mode == 0) rt_panic(op == OP_DIV ? "div overflow" : "rem overflow");
+            r = op == OP_REM ? rt_w(0, 0) : mode == 1 ? x : rt_w(~0ULL, RT_W_SIGN - 1);
+            break;
+        }
+        nx = rt_w_neg_p(x); ny = rt_w_neg_p(y);
+        rt_w_udivmod(rt_w_abs(x), rt_w_abs(y), &q, &rem);
+        /* the quotient rounds toward zero; the remainder takes the dividend's sign */
+        r = op == OP_DIV ? (nx != ny ? rt_w_neg(q) : q) : (nx ? rt_w_neg(rem) : rem);
+        break;
+    case OP_AND: r = rt_w(x.lo & y.lo, x.hi & y.hi); break;
+    case OP_OR: r = rt_w(x.lo | y.lo, x.hi | y.hi); break;
+    case OP_XOR: r = rt_w(x.lo ^ y.lo, x.hi ^ y.hi); break;
+    case OP_EQ: rt_scalar(d, rt_w_eq(x, y)); return;
+    case OP_NE: rt_scalar(d, !rt_w_eq(x, y)); return;
+    case OP_LT: rt_scalar(d, rt_w_lt(x, y, is_signed)); return;
+    case OP_LE: rt_scalar(d, !rt_w_lt(y, x, is_signed)); return;
+    case OP_GT: rt_scalar(d, rt_w_lt(y, x, is_signed)); return;
+    case OP_GE: rt_scalar(d, !rt_w_lt(x, y, is_signed)); return;
+    case OP_MIN: r = rt_w_lt(y, x, is_signed) ? y : x; break;
+    case OP_MAX: r = rt_w_lt(x, y, is_signed) ? y : x; break;
+    default: rt_panic("128-bit binary op");
+    }
+    rt_put128(d, r);
+}
+static void rt_not128(rv_t* d, const rv_t* a) { rt_w128 x = rt_get128(a); rt_put128(d, rt_w(~x.lo, ~x.hi)); }
+/* unary ops of rt_unary_int at 128 bits; the counts are returned in the same 128-bit type */
+static void rt_unary128(rv_t* d, int op, int is_signed, const rv_t* a) {
+    rt_w128 x = rt_get128(a), r = rt_w(0, 0);
+    switch (op) {
+    case OPU_NEG:
+        if (is_signed ? rt_w_eq(x, rt_w(0, RT_W_SIGN)) : (x.lo | x.hi) != 0) rt_panic("neg overflow");
+        r = rt_w_neg(x); break;
+    case OPU_CLZ: r = rt_w(x.hi ? rt_clz64(x.hi) : 64 + rt_clz64(x.lo), 0); break;
+    case OPU_CTZ: r = rt_w(x.lo ? rt_ctz64(x.lo) : 64 + rt_ctz64(x.hi), 0); break;
+    case OPU_POPCNT: r = rt_w(rt_pop64(x.lo) + rt_pop64(x.hi), 0); break;
+    case OPU_BSWAP: r = rt_w(rt_bswap64(x.hi), rt_bswap64(x.lo)); break;
+    case OPU_BITREV: r = rt_w(rt_brev64(x.hi), rt_brev64(x.lo)); break;
+    case OPU_ABS: r = rt_w_abs(x); break;   /* Wrapping (signed only): MIN stays MIN */
+    default: rt_panic("128-bit unary op");
+    }
+    rt_put128(d, r);
+}
+/* an integer cast where either side is 128 bits: the source's mathematical value (zero- or
+   sign-extended from its width), then its low to_bits bits (Cast is exact upstream, and the
+   compiler checks first; TruncatingCast keeps the low bits) */
+static void rt_cast_wide(rv_t* d, uint32_t from_bits, int from_signed, uint32_t to_bits, const rv_t* a) {
+    rt_w128 x = rt_get_wide(a, from_bits, from_signed);
+    if (to_bits >= 128) rt_put128(d, x);
+    else rt_scalar(d, x.lo & rt_mask(to_bits));
+}
+/* Wide OverflowingAdd/Sub/Mul at 128 bits -> the pair (wrapped, overflowed) at the offsets of the
+   intrinsic's pair type (voff 16 bytes, boff 1 byte, size total), as rt_construct_at lays it out */
+static void rt_overflowing128(rv_t* d, int op, int is_signed, const rv_t* a, const rv_t* b,
+                              uint32_t voff, uint32_t boff, uint32_t size) {
+    rt_w128 x = rt_get128(a), y = rt_get128(b), r = rt_arith128(op, x, y);
+    uint8_t ov = (uint8_t)rt_inexact128(op, is_signed, x, y, r);
+    if (size > RT_VAL_BYTES) rt_panic("overflowing pair too large");
+    memset(d, 0, sizeof *d);
+    memcpy(d->b + voff, &r.lo, 8); memcpy(d->b + voff + 8, &r.hi, 8);
+    d->b[boff] = ov;
+    d->nfields = 2; d->foff[0] = (uint16_t)voff; d->fsize[0] = 16; d->foff[1] = (uint16_t)boff; d->fsize[1] = 1;
+    d->addr = (uint64_t)(uintptr_t)d->b;
+}
+/* Switch on a 128-bit value: whether it is the key (lo, hi) */
+static int rt_is128(const rv_t* v, uint64_t lo, uint64_t hi) { rt_w128 x = rt_get128(v); return x.lo == lo && x.hi == hi; }
+
 /* ---- M2: statically laid-out aggregates (offsets computed by tools/layout.py) ---- */
 static void rt_tag_write(uint8_t* p, uint32_t size, uint64_t v) { memcpy(p, &v, size); }
 static uint64_t rt_tag_read(const uint8_t* p, uint32_t size) { uint64_t v = 0; memcpy(&v, p, size); return v; }
@@ -533,7 +757,7 @@ static void rt_extract_at(rv_t* d, const rv_t* src, uint32_t off, uint32_t size,
         d->addr = rt_load_int((uint64_t)(uintptr_t)base, size);
         rt_set_bits(d, d->addr);
     } else {
-        memcpy(d->b, base, size > 8 ? 8 : size);
+        memcpy(d->b, base, size > 16 ? 16 : size);   /* a scalar: up to 16 bytes (class 'X') */
     }
 }
 

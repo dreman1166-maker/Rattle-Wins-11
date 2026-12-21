@@ -66,7 +66,9 @@ def ty_info(ty, env):
     if ty.startswith('Int('):
         it = ty[4:-1]
         bits = int(it[1:])
-        return (str(bits // 8), bits, it[0] == 'I')
+        # u128/i128 are class 'X' (16 bytes, two 64-bit halves in the runtime): one character, as
+        # the C class literals and Construct's class string need
+        return ('X' if bits == 128 else str(bits // 8), bits, it[0] == 'I')
     raise Unsupported('type %r' % (ty,))
 
 BINOPS = {'Add': 'OP_ADD', 'Sub': 'OP_SUB', 'Mul': 'OP_MUL', 'Div': 'OP_DIV', 'Rem': 'OP_REM',
@@ -389,10 +391,22 @@ class Gen:
         """Return a C expression naming an rv_t for the operand; emits a temp for constants."""
         if op[0] == 'Copy':
             return '&l%d' % op[1]
-        if op[0] == 'Const':
+        if op[0] in ('Const', 'Wide'):
+            # Wide (WideConstant) carries a u128, used only when the bits exceed u64::MAX; both are
+            # the zero-extended bit pattern of the type (upstream constant_value)
             self.tmp += 1
             name = 'k%d_%d' % (tag, self.tmp)
-            self.emit('rv_t %s; rt_scalar(&%s, %dULL);' % (name, name, op[2] & ((1 << 64) - 1)), ind)
+            try:
+                wide = ty_info(op[1], gterms)[0] == 'X'
+            except Unsupported:
+                wide = False   # kinds ty_info does not model (floats) keep the 64-bit constant
+            if wide:
+                bits = op[2] & ((1 << 128) - 1)
+                self.emit('rv_t %s; rt_scalar128(&%s, %dULL, %dULL);' % (name, name, bits & ((1 << 64) - 1), bits >> 64), ind)
+            elif op[0] == 'Wide':
+                raise Unsupported('wide constant %#x of type %r' % (op[2], op[1]))
+            else:
+                self.emit('rv_t %s; rt_scalar(&%s, %dULL);' % (name, name, op[2] & ((1 << 64) - 1)), ind)
             return '&' + name
         raise Unsupported('operand %r' % (op,))
 
@@ -666,6 +680,21 @@ class Gen:
             self.emit('} else {', ind)
             self.body(s[3], ctx, ind + 1)
             self.emit('}', ind)
+        elif k == 'Switch' and self.operand_cls(s[1], ltypes, gterms) == 'X':
+            # a u128/i128 operand: keys are u128 bit patterns, compared on both 64-bit halves;
+            # an if-chain (Exit is always a goto, so no C break is needed)
+            c = self.operand_expr_setup(s[1], ltypes, gterms, ind, 5)
+            kw = 'if'
+            for arm in s[2]:
+                test = ' || '.join('rt_is128(%s, %dULL, %dULL)' % (c, key & ((1 << 64) - 1), (key >> 64) & ((1 << 64) - 1))
+                                   for key in arm[1]) or '0'
+                self.emit('%s (%s) {' % (kw, test), ind)
+                self.body(arm[2], ctx, ind + 1)
+                self.emit('}', ind)
+                kw = 'else if'
+            self.emit('else {' if s[2] else '{', ind)
+            self.body(s[3], ctx, ind + 1)
+            self.emit('}', ind)
         elif k == 'Switch':
             c = self.operand_expr_setup(s[1], ltypes, gterms, ind, 5)
             self.emit('switch (rt_get_bits(%s)) {' % c, ind)
@@ -763,6 +792,21 @@ class Gen:
                 raise Unsupported('binary op %s' % name)
             mode = op[1] if len(op) > 1 else 'Strict'
             cls, bits, signed = ty_info(rv[2], gterms)
+            if cls == 'X':
+                # u128/i128: rt_binary128 on two 64-bit halves. Min/Max exist only in Strict mode;
+                # a shift or rotate amount may be any integer type, so its width and sign go along.
+                if name in ('Min', 'Max') and mode != 'Strict' or mode not in MODE_INDEX:
+                    raise Unsupported('binary op %s(%s) on %r' % (name, mode, rv[2]))
+                if name in ('Shl', 'Shr', 'RotateLeft', 'RotateRight'):
+                    bcls, bbits, bsigned = ty_info(self.local_type(rv[4], ctx), gterms)
+                    if bcls not in ('1', '2', '4', '8', 'X'):
+                        raise Unsupported('binary op %s by a %r amount' % (name, bcls))
+                else:
+                    bbits, bsigned = bits, signed
+                a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
+                b = self.operand_expr_setup(rv[4], ltypes, gterms, ind, 1)
+                self.emit('rt_binary128(&l%d, %s, %d, %d, %s, %s, %d, %d);' % (dst, BINOPS[name], MODE_INDEX[mode], 1 if signed else 0, a, b, bbits, 1 if bsigned else 0), ind)
+                return
             if name in ('Min', 'Max'):
                 # upstream: integer Min/Max exist only in Strict mode (anything else is
                 # InvalidOperands); float Min/Max have NaN/±0 rules not implemented here
@@ -783,7 +827,18 @@ class Gen:
             opname = op if isinstance(op, str) else op[0]
             cls, bits, signed = ty_info(rv[2], gterms)
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
-            if opname == 'Not':
+            if cls == 'X':
+                # u128/i128 (rt_unary128): Not, Neg (exact), the bit counts (in the same type), byte
+                # swap, bit reversal, and Abs(Wrapping) on signed; other Abs modes stay refused
+                if opname == 'Not':
+                    self.emit('rt_not128(&l%d, %s);' % (dst, a), ind)
+                elif opname in UNOPS_INT:
+                    self.emit('rt_unary128(&l%d, %s, %d, %s);' % (dst, UNOPS_INT[opname], 1 if signed else 0, a), ind)
+                elif opname == 'Abs' and op[1] == 'Wrapping' and signed:
+                    self.emit('rt_unary128(&l%d, OPU_ABS, 1, %s);' % (dst, a), ind)
+                else:
+                    raise Unsupported('unary op %s on %r' % (op, rv[2]))
+            elif opname == 'Not':
                 self.emit('rt_not(&l%d, %d, %d, %s);' % (dst, bits or 64, 1 if cls == 'b' else 0, a), ind)
             elif opname in UNOPS_INT and cls in ('1', '2', '4', '8'):
                 # integers only; float Neg/IsNan/Sqrt and Abs/ToWhole stay refused
@@ -799,8 +854,13 @@ class Gen:
         elif k in ('Cast', 'TruncatingCast'):
             f = ty_info(rv[1], gterms); t = ty_info(rv[2], gterms)
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
+            if (t[0] == 'X' or f[0] == 'X') and 'p' in (t[0], f[0]):
+                raise Unsupported('%s between a 128-bit integer and a pointer' % k)
             if t[0] == 'p' or f[0] == 'p':
                 self.emit('rt_copy(&l%d, %s); l%d.addr = rt_get_bits(&l%d) ? rt_get_bits(&l%d) : l%d.addr;' % (dst, a, dst, dst, dst, dst), ind)
+            elif t[0] == 'X' or f[0] == 'X':
+                # to or from u128/i128: the source's value extended to 128 bits, then truncated
+                self.emit('rt_cast_wide(&l%d, %d, %d, %d, %s);' % (dst, f[1] or 64, 1 if f[2] else 0, t[1] or 64, a), ind)
             else:
                 self.emit('rt_cast(&l%d, %d, %d, %d, %s);' % (dst, f[1] or 64, 1 if f[2] else 0, t[1] or 64, a), ind)
         elif k == 'StaticPointer':
@@ -925,11 +985,24 @@ class Gen:
                     cls, bits, signed = ty_info(op0[1], gterms)
                 else:
                     raise Unsupported('intrinsic %r operand %r' % (intr, op0))
-                if cls not in ('1', '2', '4', '8'):
+                if cls not in ('1', '2', '4', '8', 'X'):
                     raise Unsupported('intrinsic %r on %r' % (intr, (cls, bits, signed)))
+                opn = {'OverflowingAdd': 'OP_ADD', 'OverflowingSub': 'OP_SUB', 'OverflowingMul': 'OP_MUL'}[intr[1]]
+                if cls == 'X':
+                    # u128/i128: the (value, overflowed) pair at the offsets of the intrinsic's pair
+                    # type; the optional carry/borrow operand is not lowered at 128 bits
+                    L = self.layout(intr[2], gterms)
+                    if len(args) != 2 or len(L.variants) != 1 or len(L.variants[0]) != 2:
+                        raise Unsupported('intrinsic %r: %d operands into %r' % (intr, len(args), L))
+                    (voff, VL, _), (boff, BL, _) = L.variants[0]
+                    if VL.size != 16 or BL.size != 1:
+                        raise Unsupported('intrinsic %r pair %r' % (intr, L))
+                    a = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                    b = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
+                    self.emit('rt_overflowing128(&l%d, %s, %d, %s, %s, %d, %d, %d);' % (dst, opn, 1 if signed else 0, a, b, voff, boff, L.size), ind)
+                    return
                 a = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
                 b = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)
-                opn = {'OverflowingAdd': 'OP_ADD', 'OverflowingSub': 'OP_SUB', 'OverflowingMul': 'OP_MUL'}[intr[1]]
                 self.emit('rt_overflowing(&l%d, %s, %d, %d, %s, %s);' % (dst, opn, bits or 64, 1 if signed else 0, a, b), ind)
             elif intr[0] == 'Wide' and intr[1] == 'WideningMul':
                 # widening_mul(a, b, c, t) -> (low, high) of a*b + c + t (interpreter wide.rt); the
@@ -951,7 +1024,7 @@ class Gen:
                 # interpreter's denotation gives the first value if the condition holds, else the
                 # second. Scalars, bool and pointers only: the chosen value is copied whole.
                 cls, bits, _ = ty_info(intr[1], gterms)
-                if cls not in ('1', '2', '4', '8', 'b', 'p') or len(args) != 3 or ltypes[dst][0] != cls:
+                if cls not in ('1', '2', '4', '8', 'X', 'b', 'p') or len(args) != 3 or ltypes[dst][0] != cls:
                     raise Unsupported('intrinsic %r: %d operands into a %r local' % (intr, len(args), ltypes[dst][0]))
                 c = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
                 a = self.operand_expr_setup(args[1], ltypes, gterms, ind, 8)

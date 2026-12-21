@@ -63,6 +63,8 @@ def ty_info(ty, env):
     if ty in ('Usize',): return ('8', 64, False)
     if ty in ('Isize',): return ('8', 64, True)
     if ty in ('RawPointer', 'NonNull'): return ('p', 64, False)
+    if ty in ('Float(0)', 'MaybeNan(0)'): return ('f', 32, False)   # f32: its bits, 4 bytes
+    if ty in ('Float(1)', 'MaybeNan(1)'): return ('d', 64, False)   # f64: its bits, 8 bytes
     if ty.startswith('Int('):
         it = ty[4:-1]
         bits = int(it[1:])
@@ -80,6 +82,15 @@ BINOPS = {'Add': 'OP_ADD', 'Sub': 'OP_SUB', 'Mul': 'OP_MUL', 'Div': 'OP_DIV', 'R
 MODE_INDEX = {'Strict': 0, 'Wrapping': 1, 'Saturating': 2}
 UNOPS_INT = {'Neg': 'OPU_NEG', 'LeadingZeros': 'OPU_CLZ', 'TrailingZeros': 'OPU_CTZ',
              'CountOnes': 'OPU_POPCNT', 'SwapBytes': 'OPU_BSWAP', 'ReverseBits': 'OPU_BITREV'}
+# float classes (f32 'f', f64 'd'; MaybeNan has the same bits): binary ops rt_fbinary lowers, in
+# Strict or AnyNan mode (the computation is the same: the mode only says whether a NaN result is
+# allowed). Minimum/Maximum and the integer-only ops stay refused.
+FLOAT_CLS = ('f', 'd')
+FBINOPS = {'Add': 'OP_ADD', 'Sub': 'OP_SUB', 'Mul': 'OP_MUL', 'Div': 'OP_DIV', 'Rem': 'OP_REM',
+           'Eq': 'OP_EQ', 'Ne': 'OP_NE', 'Lt': 'OP_LT', 'Le': 'OP_LE', 'Gt': 'OP_GT', 'Ge': 'OP_GE',
+           'CopySign': 'OP_COPYSIGN'}
+FLOAT_MODES = ('Strict', 'AnyNan')
+INT_CLS = ('1', '2', '4', '8', 'X')
 
 SHIMS = {
     'std::rt::enter_main': ('rt_call_enter_main', 1),
@@ -399,7 +410,7 @@ class Gen:
             try:
                 wide = ty_info(op[1], gterms)[0] == 'X'
             except Unsupported:
-                wide = False   # kinds ty_info does not model (floats) keep the 64-bit constant
+                wide = False   # a type ty_info refuses keeps the 64-bit constant (refused where it is used)
             if wide:
                 bits = op[2] & ((1 << 128) - 1)
                 self.emit('rv_t %s; rt_scalar128(&%s, %dULL, %dULL);' % (name, name, bits & ((1 << 64) - 1), bits >> 64), ind)
@@ -779,6 +790,37 @@ class Gen:
         else:
             raise Unsupported('statement %s' % k)
 
+    def float_cast(self, dst, rv, ctx, ind):
+        """The casts that involve a float (upstream casts.rt), and SaturatingCast/BitCast/
+        RoundingCast, which only floats reach here: RoundingCast float -> float (f32 -> f64 exact,
+        f64 -> f32 rounds once) and integer -> float (nearest, ties to even, from any width up to
+        128), SaturatingCast float -> integer up to 64 bits (truncates, clamps, NaN -> 0), and
+        BitCast between a float and the unsigned integer of its width: the forms core's `as`,
+        From, to_bits/from_bits and the MaybeNan operators use. The exact Cast and the
+        TruncatingCast with a float side (core reaches neither), SaturatingCast to 128 bits (core's
+        `as u128` goes through u64 and the bits) and between integers stay refused."""
+        ltypes, gterms = ctx['ltypes'], ctx['gterms']
+        k = rv[0]
+        if k == 'RoundingCast':
+            mode, fty, tty, src = rv[1], rv[2], rv[3], rv[4]
+            if mode not in FLOAT_MODES:
+                raise Unsupported('RoundingCast(%s)' % mode)
+        else:
+            fty, tty, src = rv[1], rv[2], rv[3]
+        f, t = ty_info(fty, gterms), ty_info(tty, gterms)
+        a = self.operand_expr_setup(src, ltypes, gterms, ind, 1)
+        if f[0] in FLOAT_CLS and t[0] in FLOAT_CLS and k == 'RoundingCast':
+            self.emit('rt_f2f(&l%d, %d, %d, %s);' % (dst, 1 if f[0] == 'd' else 0, 1 if t[0] == 'd' else 0, a), ind)
+        elif f[0] in INT_CLS and t[0] in FLOAT_CLS and k == 'RoundingCast':
+            self.emit('rt_i2f(&l%d, %d, %d, %d, %s);' % (dst, f[1], 1 if f[2] else 0, 1 if t[0] == 'd' else 0, a), ind)
+        elif f[0] in FLOAT_CLS and t[0] in ('1', '2', '4', '8') and k == 'SaturatingCast':
+            self.emit('rt_f2i_sat(&l%d, %d, %d, %d, %s);' % (dst, 1 if f[0] == 'd' else 0, t[1], 1 if t[2] else 0, a), ind)
+        elif k == 'BitCast' and ((f[0], t[0]) in (('f', '4'), ('d', '8')) and not t[2]
+                                 or (f[0], t[0]) in (('4', 'f'), ('8', 'd')) and not f[2]):
+            self.emit('rt_scalar(&l%d, rt_get_bits(%s) & rt_mask(%d));' % (dst, a, f[1]), ind)
+        else:
+            raise Unsupported('%s from %r to %r' % (k, fty, tty))
+
     def rvalue(self, dst, rv, ctx, ind):
         ltypes, gterms = ctx['ltypes'], ctx['gterms']
         k = rv[0]
@@ -788,10 +830,20 @@ class Gen:
         elif k == 'Binary':
             op = rv[1]
             name = op[0]
-            if name not in BINOPS:
+            if name not in BINOPS and name not in FBINOPS:
                 raise Unsupported('binary op %s' % name)
             mode = op[1] if len(op) > 1 else 'Strict'
             cls, bits, signed = ty_info(rv[2], gterms)
+            if cls in FLOAT_CLS:
+                # upstream float_binary: both operands of the type's format (CopySign's second too)
+                if name not in FBINOPS or mode not in FLOAT_MODES or self.operand_cls(rv[4], ltypes, gterms) != cls:
+                    raise Unsupported('binary op %s(%s) on %r' % (name, mode, rv[2]))
+                a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
+                b = self.operand_expr_setup(rv[4], ltypes, gterms, ind, 1)
+                self.emit('rt_fbinary(&l%d, %s, %d, %s, %s);' % (dst, FBINOPS[name], 1 if cls == 'd' else 0, a, b), ind)
+                return
+            if name not in BINOPS:   # CopySign is float-only
+                raise Unsupported('binary op %s' % name)
             if cls == 'X':
                 # u128/i128: rt_binary128 on two 64-bit halves. Min/Max exist only in Strict mode;
                 # a shift or rotate amount may be any integer type, so its width and sign go along.
@@ -827,6 +879,20 @@ class Gen:
             opname = op if isinstance(op, str) else op[0]
             cls, bits, signed = ty_info(rv[2], gterms)
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
+            if cls in FLOAT_CLS:
+                # upstream float_unary: Neg, Abs (sign-bit ops), IsNan (-> bool), Sqrt and ToWhole
+                # (rounding 0..4) in Strict or AnyNan mode. Canonical (no path in core or std reaches
+                # it), Not and the counts stay refused.
+                wide = 1 if cls == 'd' else 0
+                fmode = op[1] if not isinstance(op, str) else 'Strict'
+                fop = {'Neg': 'OPF_NEG', 'Abs': 'OPF_ABS', 'IsNan': 'OPF_ISNAN', 'Sqrt': 'OPF_SQRT'}.get(opname)
+                if opname == 'ToWhole' and fmode in FLOAT_MODES and op[2] in (0, 1, 2, 3, 4):
+                    self.emit('rt_ftowhole(&l%d, %d, %d, %s);' % (dst, wide, op[2], a), ind)
+                elif fop and fmode in FLOAT_MODES:
+                    self.emit('rt_funary(&l%d, %s, %d, %s);' % (dst, fop, wide, a), ind)
+                else:
+                    raise Unsupported('unary op %r on %r' % (op, rv[2]))
+                return
             if cls == 'X':
                 # u128/i128 (rt_unary128): Not, Neg (exact), the bit counts (in the same type), byte
                 # swap, bit reversal, and Abs(Wrapping) on signed; other Abs modes stay refused
@@ -851,6 +917,23 @@ class Gen:
                 raise Unsupported('unary op Abs(%s) on %r' % (op[1], rv[2]))
             else:
                 raise Unsupported('unary op %s on %r' % (opname, rv[2]))
+        elif k in ('Cast', 'TruncatingCast', 'SaturatingCast', 'BitCast', 'RoundingCast') and (
+                k in ('SaturatingCast', 'BitCast', 'RoundingCast')
+                or ty_info(rv[1], gterms)[0] in FLOAT_CLS or ty_info(rv[2], gterms)[0] in FLOAT_CLS):
+            self.float_cast(dst, rv, ctx, ind)
+        elif k == 'ChooseBits':
+            # a MaybeNan's bits as the plain float: a NaN keeps the bits it was computed with
+            fmt, src = rv[1], rv[2]
+            if fmt not in (0, 1) or self.operand_cls(src, ltypes, gterms) != 'fd'[fmt] or ltypes[dst][0] != 'fd'[fmt]:
+                raise Unsupported('ChooseBits(%r) of %r into a %r local' % (fmt, src, ltypes[dst][0]))
+            self.emit('rt_copy(&l%d, %s);' % (dst, self.operand_expr_setup(src, ltypes, gterms, ind, 1)), ind)
+        elif k == 'MulAdd':
+            # a * b + c rounded once (upstream floats::mul_add), Strict or AnyNan
+            mode, cls = rv[1], ty_info(rv[2], gterms)[0]
+            if cls not in FLOAT_CLS or mode not in FLOAT_MODES or any(self.operand_cls(o, ltypes, gterms) != cls for o in rv[3:6]):
+                raise Unsupported('MulAdd(%s) on %r' % (mode, rv[2]))
+            xs = [self.operand_expr_setup(o, ltypes, gterms, ind, 1) for o in rv[3:6]]
+            self.emit('rt_fma(&l%d, %d, %s, %s, %s);' % ((dst, 1 if cls == 'd' else 0) + tuple(xs)), ind)
         elif k in ('Cast', 'TruncatingCast'):
             f = ty_info(rv[1], gterms); t = ty_info(rv[2], gterms)
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
@@ -1180,7 +1263,7 @@ class Gen:
         try:
             rcls = ty_info(f['result'], gterms)[0]
         except Unsupported:
-            rcls = None  # scalar kinds ty_info does not model (floats) are never aggregates
+            rcls = None  # a type ty_info refuses is not an aggregate (refused where it is used)
         if rcls == 'A':
             rsize = self.layout(f['result'], gterms).size
             ret_big = rsize if rsize > RT_VAL_BYTES else 0

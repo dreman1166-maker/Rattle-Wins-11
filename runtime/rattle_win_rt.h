@@ -100,13 +100,14 @@ static uint64_t rt_align_of(char cls);
 static uint64_t rt_size_of(char cls);
 
 /* Scalars: cls is the width code: '1','2','4','8' bytes, 'X' 16 bytes (u128/i128, two 64-bit
-   halves); 'b' bool; 'u' unit; 'p' pointer. */
+   halves); 'f' f32 and 'd' f64 (also MaybeNan, as their bits); 'b' bool; 'u' unit; 'p' pointer. */
 static uint64_t rt_size_of(char cls) {
     switch (cls) {
         case 'u': return 0;
         case 'b': case '1': return 1;
         case '2': return 2;
-        case '4': return 4;
+        case '4': case 'f': return 4;
+        case 'd': return 8;
         case 'X': return 16;
         default: return 8;
     }
@@ -282,7 +283,7 @@ static int64_t rt_sext(uint64_t v, uint32_t bits) {
 }
 static void rt_panic(const char* what) { rt_puts("rattle-win: panic: "); rt_puts(what); rt_puts("\n"); ExitProcess(134); }
 
-enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_MIN, OP_MAX, OP_ROTL, OP_ROTR };
+enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_MIN, OP_MAX, OP_ROTL, OP_ROTR, OP_COPYSIGN };
 
 /* Whether x op y (op Add, Sub or Mul; operands masked to `bits`) is inexact in the type, with
    r the wrapped result. Signed checks work on the bits alone: redoing the operation in int64_t
@@ -700,6 +701,234 @@ static void rt_overflowing128(rv_t* d, int op, int is_signed, const rv_t* a, con
 }
 /* Switch on a 128-bit value: whether it is the key (lo, hi) */
 static int rt_is128(const rv_t* v, uint64_t lo, uint64_t hi) { rt_w128 x = rt_get128(v); return x.lo == lo && x.hi == hi; }
+
+/* ---- M4B: floats. f32 is class 'f' and f64 class 'd'; a value is its IEEE bits in rv_t.b (4 or
+   8 bytes). MaybeNan<T> is the same bits: ChooseBits keeps them. `wide` is 0 for f32, 1 for f64.
+   Semantics are upstream float_binary / float_unary / casts (docs/upstream/interpreter-semantics.md
+   section 6), and where upstream leaves NaN bits open they are those of the Linux x86-64 backend
+   (compiler/backend/codegen/quick/src/scalars/floats.rt, baseline/src/number/remainder.rt): SSE
+   arithmetic, so a NaN operand gives that NaN quieted (the left one first) and an invalid operation
+   the default NaN (sign set, quiet); Rem is an exact long division that gives the canonical NaN
+   with the dividend's sign when there is no remainder. The other routines are exact integer code,
+   so no CRT (libm) is needed. MXCSR is the default on Windows and Linux: nearest, no FTZ/DAZ. */
+#include <immintrin.h>   /* SSE2 sqrt and conversions, FMA3; intrinsics only, nothing is linked */
+void __cpuid(int info[4], int leaf);
+#pragma intrinsic(__cpuid)
+int _fltused = 0;        /* MSVC references it from any code that uses floating point; the CRT has no part here */
+#define RT_FSIGN(w)  ((w) ? 0x8000000000000000ULL : 0x80000000ULL)
+#define RT_FINF(w)   ((w) ? 0x7FF0000000000000ULL : 0x7F800000ULL)
+#define RT_FQUIET(w) ((w) ? 0x0008000000000000ULL : 0x00400000ULL)
+#define RT_FCANON(w) ((w) ? 0x7FF8000000000000ULL : 0x7FC00000ULL)
+#define RT_FFRAC(w)  ((w) ? 52u : 23u)            /* stored fraction bits */
+#define RT_FBIAS(w)  ((w) ? 1023 : 127)
+static uint64_t rt_fbits(const rv_t* v, int wide) { uint64_t x = rt_get_bits(v); return wide ? x : x & 0xffffffffULL; }
+static void rt_fput(rv_t* d, uint64_t bits, int wide) { rt_scalar(d, wide ? bits : bits & 0xffffffffULL); }
+static int rt_fnan(uint64_t x, int wide) { return (x & ~RT_FSIGN(wide)) > RT_FINF(wide); }
+static double rt_f64_of(uint64_t x) { double r; memcpy(&r, &x, 8); return r; }
+static uint64_t rt_f64_bits(double r) { uint64_t x; memcpy(&x, &r, 8); return x; }
+static float rt_f32_of(uint64_t x) { uint32_t y = (uint32_t)x; float r; memcpy(&r, &y, 4); return r; }
+static uint64_t rt_f32_bits(float r) { uint32_t y; memcpy(&y, &r, 4); return y; }
+/* a value that is not a NaN, exactly, as a double (every f32 is one) */
+static double rt_fnum(uint64_t x, int wide) { return wide ? rt_f64_of(x) : (double)rt_f32_of(x); }
+
+/* Binary ops on two floats of one format: Add/Sub/Mul/Div/Rem in Strict or AnyNan mode (the mode
+   only says whether a NaN result is allowed, so the computation is the same), the comparisons
+   (a NaN compares unordered: only Ne holds), and CopySign. Min/Max/Minimum/Maximum stay refused
+   (core's min/max are comparisons). */
+static void rt_frem(rv_t* d, int wide, uint64_t x, uint64_t y);
+static void rt_fbinary(rv_t* d, int op, int wide, const rv_t* a, const rv_t* b) {
+    uint64_t x = rt_fbits(a, wide), y = rt_fbits(b, wide);
+    int xn = rt_fnan(x, wide), yn = rt_fnan(y, wide);
+    double p, q;
+    switch (op) {
+    case OP_EQ: rt_scalar(d, !xn && !yn && rt_fnum(x, wide) == rt_fnum(y, wide)); return;
+    case OP_NE: rt_scalar(d, xn || yn || rt_fnum(x, wide) != rt_fnum(y, wide)); return;
+    case OP_LT: rt_scalar(d, !xn && !yn && rt_fnum(x, wide) < rt_fnum(y, wide)); return;
+    case OP_LE: rt_scalar(d, !xn && !yn && rt_fnum(x, wide) <= rt_fnum(y, wide)); return;
+    case OP_GT: rt_scalar(d, !xn && !yn && rt_fnum(x, wide) > rt_fnum(y, wide)); return;
+    case OP_GE: rt_scalar(d, !xn && !yn && rt_fnum(x, wide) >= rt_fnum(y, wide)); return;
+    case OP_COPYSIGN: rt_fput(d, (x & ~RT_FSIGN(wide)) | (y & RT_FSIGN(wide)), wide); return;
+    case OP_REM: rt_frem(d, wide, x, y); return;
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: break;
+    default: rt_panic("float binary op");
+    }
+    /* SSE: a NaN operand comes out quieted, the left one if both are NaNs */
+    if (xn) { rt_fput(d, x | RT_FQUIET(wide), wide); return; }
+    if (yn) { rt_fput(d, y | RT_FQUIET(wide), wide); return; }
+    if (wide) {
+        p = rt_f64_of(x); q = rt_f64_of(y);
+        rt_fput(d, rt_f64_bits(op == OP_ADD ? p + q : op == OP_SUB ? p - q : op == OP_MUL ? p * q : p / q), 1);
+    } else {
+        float s = rt_f32_of(x), t = rt_f32_of(y);   /* single precision ops (addss...), rounded once */
+        rt_fput(d, rt_f32_bits(op == OP_ADD ? s + t : op == OP_SUB ? s - t : op == OP_MUL ? s * t : s / t), 0);
+    }
+}
+
+/* Rem = C fmod, exact (the Linux backend's Runtime::Remainder): an infinite or NaN dividend, a NaN
+   divisor or a zero divisor gives the canonical NaN with the dividend's sign; otherwise the
+   remainder of the truncated quotient, which has the dividend's sign (zero included). Long
+   division on the significands, as musl's fmod. */
+static void rt_frem(rv_t* d, int wide, uint64_t x, uint64_t y) {
+    uint64_t sign = RT_FSIGN(wide), sx = x & sign, ux = x & ~sign, uy = y & ~sign, i;
+    uint64_t hidden = 1ULL << RT_FFRAC(wide), fmask = hidden - 1;
+    int64_t ex, ey;
+    if (ux >= RT_FINF(wide) || uy > RT_FINF(wide) || uy == 0) { rt_fput(d, RT_FCANON(wide) | sx, wide); return; }
+    if (ux < uy) { rt_fput(d, x, wide); return; }   /* |x| < |y| (bits order magnitudes): x itself */
+    ex = (int64_t)(ux >> RT_FFRAC(wide)); ey = (int64_t)(uy >> RT_FFRAC(wide));
+    /* significands with the hidden bit; a subnormal is normalized, its exponent going below 1 */
+    if (!ex) { ex = 1; while (!(ux & hidden)) { ux <<= 1; ex--; } } else ux = (ux & fmask) | hidden;
+    if (!ey) { ey = 1; while (!(uy & hidden)) { uy <<= 1; ey--; } } else uy = (uy & fmask) | hidden;
+    for (; ex > ey; ex--) {
+        i = ux - uy;
+        if (!(i >> 63)) { if (!i) { rt_fput(d, sx, wide); return; } ux = i; }
+        ux <<= 1;
+    }
+    i = ux - uy;
+    if (!(i >> 63)) { if (!i) { rt_fput(d, sx, wide); return; } ux = i; }
+    while (!(ux & hidden)) { ux <<= 1; ex--; }
+    if (ex > 0) ux = (ux & fmask) | ((uint64_t)ex << RT_FFRAC(wide));
+    else ux >>= (uint32_t)(1 - ex);                   /* a subnormal remainder: exact */
+    rt_fput(d, sx | ux, wide);
+}
+
+/* Unary float ops: Neg and Abs are sign-bit operations (a NaN keeps its payload), IsNan gives a
+   bool, Sqrt is SSE's (correctly rounded; a
+   NaN comes out quieted, a negative number gives the default NaN). */
+enum { OPF_NEG, OPF_ABS, OPF_ISNAN, OPF_SQRT };
+static void rt_funary(rv_t* d, int op, int wide, const rv_t* a) {
+    uint64_t x = rt_fbits(a, wide);
+    switch (op) {
+    case OPF_NEG: rt_fput(d, x ^ RT_FSIGN(wide), wide); return;
+    case OPF_ABS: rt_fput(d, x & ~RT_FSIGN(wide), wide); return;
+    case OPF_ISNAN: rt_scalar(d, rt_fnan(x, wide)); return;
+    case OPF_SQRT:
+        if (wide) rt_fput(d, rt_f64_bits(_mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(rt_f64_of(x))))), 1);
+        else rt_fput(d, rt_f32_bits(_mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(rt_f32_of(x))))), 0);
+        return;
+    default: rt_panic("float unary op");
+    }
+}
+
+/* ToWhole(mode, rounding): the integer the rounding picks, in the same format, exact (roundsd on
+   Linux; TiesAway there adds almost a half and truncates, which gives the same number). Rounding:
+   0 TowardZero, 1 TowardNegative, 2 TowardPositive, 3 TiesAway, 4 TiesEven. The sign is kept, so a
+   result of zero is -0.0 for a negative input; a NaN comes out quieted; whole numbers, zeros and
+   infinities are themselves. */
+static void rt_ftowhole(rv_t* d, int wide, int rounding, const rv_t* a) {
+    uint64_t x = rt_fbits(a, wide), sign = x & RT_FSIGN(wide), mag = x & ~RT_FSIGN(wide);
+    uint32_t F = RT_FFRAC(wide);
+    int neg = sign != 0, up;
+    int64_t e;
+    if (mag > RT_FINF(wide)) { rt_fput(d, x | RT_FQUIET(wide), wide); return; }
+    e = (int64_t)(mag >> F) - RT_FBIAS(wide);
+    if (mag == 0 || e >= (int64_t)F) { rt_fput(d, x, wide); return; }   /* zero, infinite or whole */
+    if (e < 0) {   /* 0 < |x| < 1: the result is 0 or 1 in magnitude */
+        switch (rounding) {
+        case 0: up = 0; break;
+        case 1: up = neg; break;
+        case 2: up = !neg; break;
+        case 3: up = e == -1; break;                                           /* |x| >= 0.5 */
+        default: up = e == -1 && mag != ((uint64_t)(RT_FBIAS(wide) - 1) << F); /* |x| > 0.5 */
+        }
+        rt_fput(d, sign | (up ? (uint64_t)RT_FBIAS(wide) << F : 0), wide);
+        return;
+    }
+    {   /* 1 <= |x| < 2^F: the low fb bits of the significand are the fraction */
+        uint32_t fb = F - (uint32_t)e;
+        uint64_t mask = (1ULL << fb) - 1, frac = mag & mask, half = 1ULL << (fb - 1);
+        if (!frac) { rt_fput(d, x, wide); return; }
+        switch (rounding) {
+        case 0: up = 0; break;
+        case 1: up = neg; break;
+        case 2: up = !neg; break;
+        case 3: up = frac >= half; break;
+        default: up = frac > half || (frac == half && ((mag >> fb) & 1)); break;
+        }
+        mag &= ~mask;
+        if (up) mag += 1ULL << fb;   /* a carry into the exponent field is the next power of two */
+        rt_fput(d, sign | mag, wide);
+    }
+}
+
+/* MulAdd(mode, ty, a, b, c) = a * b + c rounded once (FMA3, as the Linux backend). NaN operands
+   are picked here, in the order the Linux reference gives them (a, then b, then c, quieted; a NaN
+   c also wins over an invalid inf * 0), so the result does not depend on which FMA form MSVC
+   emits; without NaN operands the hardware result (the default NaN for inf * 0) is the same in
+   every form. */
+static int rt_fma3 = -1;
+static void rt_fma(rv_t* d, int wide, const rv_t* a, const rv_t* b, const rv_t* c) {
+    uint64_t x = rt_fbits(a, wide), y = rt_fbits(b, wide), z = rt_fbits(c, wide);
+    if (rt_fma3 < 0) {   /* CPUID.1:ECX FMA (bit 12) and OSXSAVE (bit 27), and the OS saves YMM state */
+        int info[4];
+        __cpuid(info, 1);
+        rt_fma3 = ((info[2] >> 12) & 1) && ((info[2] >> 27) & 1) && (_xgetbv(0) & 6) == 6;
+    }
+    if (rt_fnan(x, wide)) { rt_fput(d, x | RT_FQUIET(wide), wide); return; }
+    if (rt_fnan(y, wide)) { rt_fput(d, y | RT_FQUIET(wide), wide); return; }
+    if (rt_fnan(z, wide)) { rt_fput(d, z | RT_FQUIET(wide), wide); return; }
+    if (!rt_fma3) rt_panic("fused multiply-add needs a CPU with FMA3");
+    if (wide) rt_fput(d, rt_f64_bits(_mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(rt_f64_of(x)), _mm_set_sd(rt_f64_of(y)), _mm_set_sd(rt_f64_of(z))))), 1);
+    else rt_fput(d, rt_f32_bits(_mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(rt_f32_of(x)), _mm_set_ss(rt_f32_of(y)), _mm_set_ss(rt_f32_of(z))))), 0);
+}
+
+/* Float to float: f32 -> f64 is exact; f64 -> f32 rounds to nearest even once (cvtsd2ss); a NaN
+   comes out quieted, keeping the top of its payload, as the hardware converts it. */
+static void rt_f2f(rv_t* d, int from_wide, int to_wide, const rv_t* a) {
+    uint64_t x = rt_fbits(a, from_wide);
+    if (from_wide == to_wide) { rt_fput(d, x, to_wide); return; }
+    if (from_wide) rt_fput(d, rt_f32_bits(_mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), _mm_set_sd(rt_f64_of(x))))), 0);
+    else rt_fput(d, rt_f64_bits(_mm_cvtsd_f64(_mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(rt_f32_of(x))))), 1);
+}
+
+/* An integer of any width (1..128 bits) to the nearest float, ties to even, rounded once (so
+   u128 -> f32 is direct, not through f64); too large for the format is infinity; 0 is +0.0. */
+static void rt_i2f(rv_t* d, uint32_t from_bits, int from_signed, int wide, const rv_t* a) {
+    rt_w128 m = rt_get_wide(a, from_bits, from_signed);
+    uint32_t M = RT_FFRAC(wide) + 1, p;
+    uint64_t sign = 0, q;
+    int64_t e;
+    if (from_signed && rt_w_neg_p(m)) { sign = RT_FSIGN(wide); m = rt_w_neg(m); }   /* MIN: 2^127 */
+    if (!m.lo && !m.hi) { rt_fput(d, 0, wide); return; }
+    p = m.hi ? 127 - rt_clz64(m.hi) : 63 - rt_clz64(m.lo);   /* the top set bit */
+    if (p < M) q = m.lo << (M - 1 - p);                      /* exact */
+    else {
+        uint32_t s = p - (M - 1);
+        rt_w128 low, half;
+        q = rt_w_lshr(m, s).lo;                              /* the top M bits */
+        low = rt_w_sub(m, rt_w_shl(rt_w(q, 0), s));          /* the bits below them */
+        half = rt_w_shl(rt_w(1, 0), s - 1);
+        if (rt_w_ult(half, low) || (rt_w_eq(low, half) && (q & 1))) {
+            q++;
+            if (q >> M) { q >>= 1; p++; }
+        }
+    }
+    e = (int64_t)p + RT_FBIAS(wide);
+    if (e >= (wide ? 2047 : 255)) { rt_fput(d, sign | RT_FINF(wide), wide); return; }
+    rt_fput(d, sign | ((uint64_t)e << RT_FFRAC(wide)) | (q & ((1ULL << RT_FFRAC(wide)) - 1)), wide);
+}
+
+/* A float to an integer of to_bits (8..128) bits, truncated toward zero and clamped to the type,
+   NaN -> 0 (SaturatingCast, Rust's `as`); an exact Cast gives the same, since its value fits. */
+static void rt_f2i_sat(rv_t* d, int wide, uint32_t to_bits, int to_signed, const rv_t* a) {
+    uint64_t x = rt_fbits(a, wide), mag = x & ~RT_FSIGN(wide);
+    uint32_t F = RT_FFRAC(wide);
+    int neg = (x & RT_FSIGN(wide)) != 0, big = 0;
+    int64_t e = (int64_t)(mag >> F) - RT_FBIAS(wide);
+    rt_w128 m = rt_w(0, 0), most, r;
+    if (rt_fnan(x, wide)) { rt_scalar(d, 0); return; }
+    if (e >= 127) big = 1;                                  /* 2^127 or more, infinity included */
+    else if (e >= 0) {
+        uint64_t sig = (mag & ((1ULL << F) - 1)) | (1ULL << F);
+        m = e >= (int64_t)F ? rt_w_shl(rt_w(sig, 0), (uint32_t)(e - F)) : rt_w(sig >> (F - (uint32_t)e), 0);
+    }
+    most = to_bits >= 128 ? rt_w(~0ULL, ~0ULL) : rt_w_lshr(rt_w(~0ULL, ~0ULL), 128 - to_bits);   /* 2^n - 1 */
+    if (to_signed) most = rt_w_lshr(most, 1);                                                     /* 2^(n-1) - 1 */
+    if (!neg) r = big || rt_w_ult(most, m) ? most : m;
+    else if (!to_signed) r = rt_w(0, 0);
+    else r = big || rt_w_ult(rt_w_add(most, rt_w(1, 0)), m) ? rt_w_neg(rt_w_add(most, rt_w(1, 0))) : rt_w_neg(m);
+    if (to_bits >= 128) rt_put128(d, r);
+    else rt_scalar(d, r.lo & rt_mask(to_bits));
+}
 
 /* ---- M2: statically laid-out aggregates (offsets computed by tools/layout.py) ---- */
 static void rt_tag_write(uint8_t* p, uint32_t size, uint64_t v) { memcpy(p, &v, size); }

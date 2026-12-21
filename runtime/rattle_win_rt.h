@@ -916,13 +916,10 @@ static void rt_put_time(uint8_t* p, DWORD lo, DWORD hi) {
     rt_put64(p, u / 10000000ULL);
     rt_put64(p + 8, (u % 10000000ULL) * 100);
 }
-static void rt_sys_fstat(rv_t* d, const rv_t* fd, const rv_t* status) {
-    HANDLE h = rt_fd_handle(rt_get_bits(fd) & 0xffffffffULL);
-    uint8_t* st = (uint8_t*)(uintptr_t)rt_ptr(status);
+static void rt_stat_handle(rv_t* d, HANDLE h, uint8_t* st) {
     DWORD info[13], type;   /* BY_HANDLE_FILE_INFORMATION: attrs, 3 FILETIMEs, serial, size hi/lo, links, index hi/lo */
     uint32_t m;
     uint64_t size;
-    if (!h) { rt_fail(d, 9); return; }
     memset(st, 0, 144);
     type = GetFileType(h);
     if (type == 2 || type == 3) {                    /* FILE_TYPE_CHAR, FILE_TYPE_PIPE */
@@ -946,6 +943,36 @@ static void rt_sys_fstat(rv_t* d, const rv_t* fd, const rv_t* status) {
     rt_put_time(st + 88, info[5], info[6]);          /* last write */
     rt_put_time(st + 104, info[5], info[6]);         /* status change: Win32 keeps none; last write */
     rt_scalar(d, 0);
+}
+static void rt_sys_fstat(rv_t* d, const rv_t* fd, const rv_t* status) {
+    HANDLE h = rt_fd_handle(rt_get_bits(fd) & 0xffffffffULL);
+    if (!h) { rt_fail(d, 9); return; }
+    rt_stat_handle(d, h, (uint8_t*)(uintptr_t)rt_ptr(status));
+}
+/* newfstatat(dirfd, path, status, flags, path_size) -> 0, the same struct stat as fstat.
+   AT_EMPTY_PATH (0x1000) with an empty path stats dirfd itself; AT_SYMLINK_NOFOLLOW (0x100)
+   opens a reparse point rather than its target. The path is opened for attributes only. */
+static void rt_sys_newfstatat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* status, const rv_t* flags, const rv_t* size) {
+    uint64_t err = 0, f = rt_get_bits(flags);
+    uint8_t* st = (uint8_t*)(uintptr_t)rt_ptr(status);
+    const char* s = (const char*)(uintptr_t)rt_ptr(path);
+    const uint16_t* w;
+    DWORD attrs = 0x02000000UL;                                   /* BACKUP_SEMANTICS: directories too */
+    HANDLE h;
+    if ((f & 0x1000) && (rt_get_bits(size) == 0 || !s[0])) {
+        h = rt_fd_handle(rt_get_bits(dirfd) & 0xffffffffULL);
+        if (!h) { rt_fail(d, 9); return; }
+        rt_stat_handle(d, h, st);
+        return;
+    }
+    w = rt_path(path, size, &err);
+    if (!w) { rt_fail(d, err); return; }
+    if (!rt_dirfd_ok(dirfd, w)) { rt_fail(d, 38); return; }
+    if (f & 0x100) attrs |= 0x00200000UL;                         /* OPEN_REPARSE_POINT */
+    h = CreateFileW(w, 0x80 /* FILE_READ_ATTRIBUTES */, 7, 0, 3 /* OPEN_EXISTING */, attrs, 0);
+    if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    rt_stat_handle(d, h, st);
+    CloseHandle(h);
 }
 /* unlinkat(dirfd, path, flags, path_size) -> 0. AT_REMOVEDIR (0x200) removes a directory;
    otherwise a directory is EISDIR, as on Linux. */

@@ -1,0 +1,62 @@
+// M3 targeted regression (syscall coverage): mkdirat's descriptor errors, through the raw
+// std::os::linux wrappers. Linux resolves a relative path under dirfd, so a dirfd that is not open
+// is EBADF and one that is not a directory is ENOTDIR; an absolute path ignores dirfd altogether,
+// and an empty path is ENOENT before dirfd is looked at. Console and stdio descriptors are left out
+// on purpose: what they are depends on how the runner wires them. Cases:
+//   a  openat(AT_FDCWD, file, O_RDONLY | O_CLOEXEC) gives a descriptor of a regular file
+//   b  mkdirat(file fd, "x") is ENOTDIR
+//   c  mkdirat(200, "x") is EBADF (200 was never opened)
+//   d  mkdirat(closed directory fd, "x") is EBADF
+//   e  mkdirat(200, "/<absent>/sub") is ENOENT (absolute: the bad descriptor is ignored)
+//   f  mkdirat(file fd, "") is ENOENT (empty path first)
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::fs;
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const ENOENT: isize = -2;
+const EBADF: isize = -9;
+const ENOTDIR: isize = -20;
+const ENOSYS: isize = -38;
+
+fn main() {
+    let file = "rattle_m3_mkdirat_badfd.txt";
+    fs::write(file, "x").unwrap();
+    let ffd = linux::openat(AT_FDCWD, b"rattle_m3_mkdirat_badfd.txt\0", O_CLOEXEC, 0);
+    let a = if ffd >= 0 { 10 } else { 1 };
+    let fdf = if ffd >= 0 { ffd as u32 } else { 0 };
+    let b = match linux::mkdirat(fdf, b"x\0", 0o777) {
+        ENOTDIR => 20,
+        ENOSYS => 2,
+        EBADF => 3,
+        _ => 4,
+    };
+    let c = match linux::mkdirat(200, b"x\0", 0o777) {
+        EBADF => 30,
+        ENOSYS => 5,
+        _ => 6,
+    };
+    let dfd = linux::openat(AT_FDCWD, b".\0", O_DIRECTORY | O_CLOEXEC, 0);
+    let closed = if dfd >= 0 && unsafe { linux::close(dfd as u32) } == 0 { dfd as u32 } else { 199 };
+    let d = match linux::mkdirat(closed, b"x\0", 0o777) {
+        EBADF => if dfd >= 0 { 40 } else { 7 },
+        ENOSYS => 8,
+        _ => 12,
+    };
+    let e = match linux::mkdirat(200, b"/rattle_m3_mkdirat_badfd_absent/sub\0", 0o777) {
+        ENOENT => 50,
+        EBADF => 9,
+        _ => 13,
+    };
+    let f = match linux::mkdirat(fdf, b"\0", 0o777) {
+        ENOENT => 60,
+        ENOTDIR => 11,
+        _ => 14,
+    };
+    if ffd >= 0 { let _ = unsafe { linux::close(fdf) }; }
+    let _ = fs::remove_file(file);
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

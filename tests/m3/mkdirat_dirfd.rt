@@ -1,0 +1,56 @@
+// M3 targeted regression (syscall coverage): mkdirat with a real directory descriptor, through the
+// raw std::os::linux wrappers (library/std/src/os/linux.rt: openat, mkdirat, close). On Linux a
+// relative path is resolved under the descriptor's directory, and an absolute path ignores the
+// descriptor. The Win32 runtime handles only AT_FDCWD or an absolute path (rt_dirfd_ok), so a
+// relative path under a real descriptor gets ENOSYS. Cases:
+//   a  mkdirat(AT_FDCWD, base) creates the base directory
+//   b  openat(AT_FDCWD, base, O_DIRECTORY | O_CLOEXEC) gives a descriptor
+//   c  mkdirat(fd, "child") creates base/child (relative to the descriptor)
+//   d  File::remove_dir("<base>/child") finds and removes it
+//   e  mkdirat(fd, "missing/sub") is ENOENT (relative, missing parent)
+//   f  mkdirat(fd, "/<absent>/sub") is ENOENT (absolute: the descriptor is ignored; creates nothing)
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::fs::File;
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const ENOSYS: isize = -38;
+const ENOENT: isize = -2;
+
+fn main() {
+    let _ = File::remove_dir("rattle_m3_mkdirat_dirfd_d/child");   // leftovers from an aborted run
+    let _ = File::remove_dir("rattle_m3_mkdirat_dirfd_d");
+    let a = match linux::mkdirat(AT_FDCWD, b"rattle_m3_mkdirat_dirfd_d\0", 0o777) {
+        0 => 10,
+        ENOSYS => 1,
+        _ => 2,
+    };
+    let fd = linux::openat(AT_FDCWD, b"rattle_m3_mkdirat_dirfd_d\0", O_DIRECTORY | O_CLOEXEC, 0);
+    let b = if fd >= 0 { 20 } else { 3 };
+    let dir = if fd >= 0 { fd as u32 } else { 0 };
+    let c = match linux::mkdirat(dir, b"child\0", 0o777) {
+        0 => 40,
+        ENOSYS => 4,
+        _ => 5,
+    };
+    let d = match File::remove_dir("rattle_m3_mkdirat_dirfd_d/child") {
+        Ok(()) => 30,
+        Err(_) => 6,
+    };
+    let e = match linux::mkdirat(dir, b"missing/sub\0", 0o777) {
+        ENOENT => 50,
+        ENOSYS => 7,
+        _ => 8,
+    };
+    let f = match linux::mkdirat(dir, b"/rattle_m3_mkdirat_dirfd_absent/sub\0", 0o777) {
+        ENOENT => 60,
+        ENOSYS => 9,
+        _ => 11,
+    };
+    if fd >= 0 { let _ = unsafe { linux::close(dir) }; }
+    let _ = File::remove_dir("rattle_m3_mkdirat_dirfd_d");
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 40 + 30 + 50 + 60 = 210
+}

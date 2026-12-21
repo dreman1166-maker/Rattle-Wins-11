@@ -21,9 +21,11 @@ __declspec(dllimport) BOOL __stdcall ReadFile(HANDLE h, void* buf, DWORD n, DWOR
 __declspec(dllimport) BOOL __stdcall CloseHandle(HANDLE h);
 __declspec(dllimport) BOOL __stdcall DeleteFileW(const uint16_t* name);
 __declspec(dllimport) BOOL __stdcall RemoveDirectoryW(const uint16_t* name);
+__declspec(dllimport) BOOL __stdcall CreateDirectoryW(const uint16_t* name, void* security);
 __declspec(dllimport) DWORD __stdcall GetFileAttributesW(const uint16_t* name);
 __declspec(dllimport) DWORD __stdcall GetFileType(HANDLE h);
 __declspec(dllimport) BOOL __stdcall GetFileInformationByHandle(HANDLE h, void* info);
+__declspec(dllimport) DWORD __stdcall GetFinalPathNameByHandleW(HANDLE h, uint16_t* buf, DWORD n, DWORD flags);
 __declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned int codepage, DWORD flags, const char* s, int n,
                                                         uint16_t* w, int wn);
 
@@ -990,6 +992,71 @@ static void rt_sys_unlinkat(rv_t* d, const rv_t* dirfd, const rv_t* path, const 
     a = GetFileAttributesW(w);
     if (a != 0xFFFFFFFFUL && (a & 0x10)) { rt_fail(d, 21); return; }   /* EISDIR */
     if (!DeleteFileW(w)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    rt_scalar(d, 0);
+}
+/* mkdir(path, mode, path_size) -> 0. mode (permission bits) has no Win32 counterpart. A missing
+   parent is ENOENT and an existing path EEXIST, as on Linux (rt_errno_of). */
+static void rt_sys_mkdir(rv_t* d, const rv_t* path, const rv_t* mode, const rv_t* size) {
+    uint64_t err = 0;
+    const uint16_t* w = rt_path(path, size, &err);
+    (void)mode;
+    if (!w) { rt_fail(d, err); return; }
+    if (!CreateDirectoryW(w, 0)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    rt_scalar(d, 0);
+}
+/* The Win32 path a *at call uses, as Linux resolves it: an absolute path or AT_FDCWD gives the
+   path itself; otherwise the path is relative to dirfd's directory, which must be open (else
+   EBADF 9) and a directory on disk (else ENOTDIR 20, as for a tty). The directory's path comes from
+   GetFinalPathNameByHandleW without its \\?\ prefix (\\?\UNC\ becomes \\), so Win32 still treats
+   '/', '.' and '..' in the joined path as Linux does. 0 with *err set on failure. */
+static uint16_t rt_wjoin[32768];
+static const uint16_t* rt_at_path(const rv_t* dirfd, const uint16_t* w, uint64_t* err) {
+    HANDLE h;
+    DWORD info[13], n, skip = 0, i, k;
+    if (rt_dirfd_ok(dirfd, w)) return w;
+    h = rt_fd_handle(rt_get_bits(dirfd) & 0xffffffffULL);
+    if (!h) { *err = 9; return 0; }
+    if (GetFileType(h) != 1 /* FILE_TYPE_DISK */ || !GetFileInformationByHandle(h, info) || !(info[0] & 0x10)) {
+        *err = 20; return 0;
+    }
+    n = GetFinalPathNameByHandleW(h, rt_wjoin, 32767, 0 /* NORMALIZED, DOS volume name */);
+    if (n == 0) { *err = rt_errno_of(GetLastError()); return 0; }
+    if (n >= 32767) { *err = 36; return 0; }
+    if (n >= 8 && rt_wjoin[0] == '\\' && rt_wjoin[1] == '\\' && rt_wjoin[2] == '?' && rt_wjoin[3] == '\\') {
+        if (rt_wjoin[4] == 'U' && rt_wjoin[5] == 'N' && rt_wjoin[6] == 'C' && rt_wjoin[7] == '\\') {
+            skip = 6; rt_wjoin[6] = '\\';                     /* \\?\UNC\srv\share -> \\srv\share */
+        } else if (rt_wjoin[5] == ':') {
+            skip = 4;                                         /* \\?\X:\dir -> X:\dir */
+        }
+    }
+    for (i = 0; i + skip <= n; i++) rt_wjoin[i] = rt_wjoin[i + skip];
+    n -= skip;
+    if (n && rt_wjoin[n - 1] != '\\') rt_wjoin[n++] = '\\';
+    for (k = 0; w[k]; k++) {
+        if (n >= 32767) { *err = 36; return 0; }
+        rt_wjoin[n++] = w[k];
+    }
+    rt_wjoin[n] = 0;
+    return rt_wjoin;
+}
+/* mkdirat(dirfd, path, mode, path_size) -> 0: mkdir, with a relative path resolved under dirfd as
+   rt_at_path does. mode (permission bits) has no Win32 counterpart. */
+static void rt_sys_mkdirat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* mode, const rv_t* size) {
+    uint64_t err = 0;
+    const uint16_t* w = rt_path(path, size, &err);
+    (void)mode;
+    if (!w) { rt_fail(d, err); return; }
+    w = rt_at_path(dirfd, w, &err);
+    if (!w) { rt_fail(d, err); return; }
+    if (!CreateDirectoryW(w, 0)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    rt_scalar(d, 0);
+}
+/* rmdir(path, path_size) -> 0: unlinkat(AT_FDCWD, path, AT_REMOVEDIR) without a dirfd */
+static void rt_sys_rmdir(rv_t* d, const rv_t* path, const rv_t* size) {
+    uint64_t err = 0;
+    const uint16_t* w = rt_path(path, size, &err);
+    if (!w) { rt_fail(d, err); return; }
+    if (!RemoveDirectoryW(w)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
     rt_scalar(d, 0);
 }
 /* exit_group(status: u8) */

@@ -1,0 +1,36 @@
+// M3 targeted regression (syscall coverage): std::fs::create_dir goes through DirBuilder to the
+// plain mkdir(path, mode) system call, and std::fs::remove_dir to the plain rmdir(path) system
+// call (library/third_party/rust/std/src/fs/tree.rt); Win32 stubbed both as ENOSYS, so every
+// directory create and remove failed. (std's File::create_dir uses mkdirat instead: see
+// mkdirat_ops.rt.) Checks a create, a second create (AlreadyExists), a missing parent (NotFound),
+// a remove, and a second remove (NotFound). Each case adds its value on success or a small code
+// on failure. No println!.
+#![dialect(Rust)]
+use std::fs;
+use std::io::ErrorKind;
+
+fn main() {
+    let dir = "rattle_m3_mkdir_ops_d";
+    let _ = fs::remove_dir(dir);                          // a leftover from an aborted run
+    let a = match fs::create_dir(dir) {
+        Ok(()) => 10,
+        Err(e) => if e.kind() == ErrorKind::Unsupported { 1 } else { 2 },
+    };
+    let b = match fs::create_dir(dir) {
+        Err(e) => if e.kind() == ErrorKind::AlreadyExists { 20 } else { 3 },
+        Ok(()) => 4,
+    };
+    let c = match fs::create_dir("rattle_m3_mkdir_ops_missing/sub") {
+        Err(e) => if e.kind() == ErrorKind::NotFound { 40 } else { 5 },
+        Ok(()) => 6,
+    };
+    let d = match fs::remove_dir(dir) {
+        Ok(()) => 30,
+        Err(_) => 7,
+    };
+    let e = match fs::remove_dir(dir) {
+        Err(e) => if e.kind() == ErrorKind::NotFound { 50 } else { 8 },
+        Ok(()) => 9,
+    };
+    std::process::exit(a + b + c + d + e);                // 10 + 20 + 40 + 30 + 50 = 150
+}

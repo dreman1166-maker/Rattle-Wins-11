@@ -3,7 +3,9 @@
 param(
   [Parameter(Mandatory = $true, Position = 0)][string]$Source,
   [string]$OutDir = "E:\agent-sandbox\rattle-win\out",
-  [switch]$Run
+  [switch]$Run,
+  # Non-std crates the program uses, as NAME=ROOT.rt, each after the ones it depends on.
+  [string[]]$Deps = @()
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -18,11 +20,32 @@ $lx = (& wsl.exe -d $distro -- wslpath -a -u ($full -replace '\\', '/')).Trim()
 $mirOut = "/mnt/" + $root.Substring(0,1).ToLower() + ($root.Substring(2) -replace '\\','/') + "/mir/$name.mir"
 $libdir = '~/.rattle/lib'
 $iflags = "--library-crates core,os,access,heap,global,alloc,std " + ((('core','access','alloc','os','std') | ForEach-Object { "--interface $libdir/$_.rti" }) -join ' ') + ' ' + ((('core','access','alloc','os','std') | ForEach-Object { "--codegen-interface $libdir/$_.rtc" }) -join ' ')
+
+# 0. dependency crates: interface, codegen interface and bodies (.rtb, which mir2c reads), each
+#    built against the std crates and the dependencies before it, as the upstream Bazel rules do
+$depBodies = @()
+if ($Deps.Count) {
+  $depDir = "$root\mir\deps"; New-Item -ItemType Directory -Force $depDir | Out-Null
+  $lxDep = (& wsl.exe -d $distro -- wslpath -a -u ($depDir -replace '\\', '/')).Trim()
+  foreach ($d in $Deps) {
+    $dn, $dsrc = $d -split '=', 2
+    if (-not $dsrc -or $dn -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { throw "bad -Deps entry: $d (want NAME=ROOT.rt)" }
+    $dfull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($dsrc)
+    if (-not (Test-Path -LiteralPath $dfull)) { throw "not found: $dsrc" }
+    $dlx = (& wsl.exe -d $distro -- wslpath -a -u ($dfull -replace '\\', '/')).Trim()
+    foreach ($st in @(@('interface', 'rti', ''), @('codegen-interface', 'rtc', ''), @('bodies', 'rtb', " --export-output $lxDep/$dn.rtg"))) {
+      & wsl.exe -d $distro -- bash -c ('$HOME/.rattle/bin/rattle ' + $st[0] + ' --crate-name ' + $dn + ' --output ' + "$lxDep/$dn.$($st[1])" + $st[2] + ' ' + $iflags + " '" + $dlx + "'")
+      if ($LASTEXITCODE -ne 0) { throw "rattle $($st[0]) $dn failed ($LASTEXITCODE)" }
+    }
+    $iflags += " --interface $lxDep/$dn.rti --codegen-interface $lxDep/$dn.rtc"
+    $depBodies += "$depDir\$dn.rtb"
+  }
+}
 & wsl.exe -d $distro -- bash -c ('$HOME/.rattle/bin/rattle mir --crate-name ' + $name + ' --output ' + $mirOut + ' ' + $iflags + " '" + $lx + "'")
 if ($LASTEXITCODE -ne 0) { throw "rattle mir failed ($LASTEXITCODE)" }
 
 # 2. MIR -> C
-& "C:\Program Files\Python314\python.exe" "$root\tools\mir2c.py" "$root\mir\$name.mir" "$root\tools" "$OutDir\$name.c"
+& "C:\Program Files\Python314\python.exe" "$root\tools\mir2c.py" "$root\mir\$name.mir" "$root\tools" "$OutDir\$name.c" @depBodies
 if ($LASTEXITCODE -ne 0) { throw "mir2c failed ($LASTEXITCODE)" }
 Copy-Item "$root\runtime\rattle_win_rt.h" $OutDir -Force
 

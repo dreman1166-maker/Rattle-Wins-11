@@ -1,0 +1,12 @@
+// Binary crate of the multi-crate regression: every value comes from crate `rwdep`.
+// scale(10, 5) = 35, pair_sum(2, 3) = 5, larger(1, 2) = 2, so the exit code is 42.
+#![dialect(Rust)]
+use rwdep::{larger, pair_sum, scale, Pair};
+
+fn main() {
+    let a = scale(10, 5);
+    let p = Pair { x: 2, y: 3 };
+    let b = pair_sum(&p);
+    let c = larger(1u64, 2u64);
+    std::process::exit((a + b + c) as i32);
+}

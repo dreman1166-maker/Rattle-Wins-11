@@ -20,12 +20,20 @@ import concrete as CC
 LIB_BODIES = {}  # function id -> (crate, name, encoded MIR body); filled by load_names
 LIB_DECLS = []   # (id, name, encoded declaration) of every library crate; filled by load_names
 
-def load_names(libdir):
+STD_CRATES = ['core', 'access', 'alloc', 'os', 'heap', 'global', 'std']
+
+def load_names(libdir, deps=()):
+    """Load the std .rtb files from libdir, then each dependency crate's .rtb (the `rattle bodies`
+    output of a non-std crate, named by its file stem), so calls into those crates find bodies and
+    their types find declarations. With no deps this is exactly the single-crate behaviour."""
     names = {}
-    for lib in ['core', 'access', 'alloc', 'os', 'heap', 'global', 'std']:
-        p = os.path.join(libdir, lib + '.rtb')
+    paths = [(lib, os.path.join(libdir, lib + '.rtb')) for lib in STD_CRATES]
+    paths += [(os.path.splitext(os.path.basename(p))[0], p) for p in deps]
+    for lib, p in paths:
         if not os.path.exists(p):
-            continue
+            if lib in STD_CRATES:
+                continue
+            raise SystemExit('mir2c: dependency bodies not found: %s' % p)
         h, fns, ds, roots, foreign, linked, pos, n = B.parse_bodies(p)
         for i, name, hdr, src in fns + linked:
             names[i] = name
@@ -1203,11 +1211,11 @@ def rt_size(cls):
     c = cls[0]
     return {'u': 0, 'b': 1, '1': 1, '2': 2, '4': 4}.get(c, 8)
 
-def census_main(mir, libdir, out):
+def census_main(mir, libdir, out, deps=()):
     """--census: lower everything reachable, collect every refused function instead of stopping
     at the first, and write a JSON report (no C). Exit 0 once the report is written."""
     import json, re
-    g = Gen(mir, load_names(libdir))
+    g = Gen(mir, load_names(libdir, deps))
     g.census = []
     fatal = None
     try:
@@ -1229,12 +1237,13 @@ def census_main(mir, libdir, out):
           % (len(g.census), len(groups), out, '; stopped early: ' + fatal if fatal else ''))
 
 if __name__ == '__main__':
+    # mir2c.py [--census] MIR LIBDIR OUT [DEP.rtb ...]: DEP.rtb are the bodies of non-std crates
     if sys.argv[1] == '--census':
-        census_main(sys.argv[2], sys.argv[3], sys.argv[4])
+        census_main(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:])
         sys.exit(0)
     mir, libdir, out = sys.argv[1], sys.argv[2], sys.argv[3]
     try:
-        g = Gen(mir, load_names(libdir))
+        g = Gen(mir, load_names(libdir, sys.argv[4:]))
         src = g.generate()
     except Unsupported as e:
         sys.stderr.write('mir2c: unsupported: %s\n' % e)

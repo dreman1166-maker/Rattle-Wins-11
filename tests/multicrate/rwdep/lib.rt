@@ -1,0 +1,20 @@
+// Library crate `rwdep` for the multi-crate regression: a plain function, a struct with a function
+// taking it by reference, and a generic function, all called from another crate.
+#![dialect(Rust)]
+
+pub fn scale(a: u64, b: u64) -> u64 {
+    a * 3 + b
+}
+
+pub struct Pair {
+    pub x: u64,
+    pub y: u64,
+}
+
+pub fn pair_sum(p: &Pair) -> u64 {
+    p.x + p.y
+}
+
+pub fn larger<T: PartialOrd + Copy>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}

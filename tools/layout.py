@@ -29,8 +29,14 @@ def scalar(ty):
     if ty.startswith('Int('):
         bits = int(ty[5:-1])
         return (bits // 8, bits // 8)
+    # f32 / f64 (MaybeNan has the same bits): natural size and alignment, as on x86-64 (M4C);
+    # other float formats stay refused
+    if ty in ('Float(0)', 'MaybeNan(0)'):
+        return (4, 4)
+    if ty in ('Float(1)', 'MaybeNan(1)'):
+        return (8, 8)
     if ty.startswith('Float(') or ty.startswith('MaybeNan('):
-        raise LayoutError('float type %s (M3)' % ty)
+        raise LayoutError('float type %s' % ty)
     return None
 
 def up(x, a):

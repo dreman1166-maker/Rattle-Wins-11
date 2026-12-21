@@ -108,6 +108,18 @@ SHIMS = {
 
 RUNTIME_SYSCALLS = {'report', 'exit_group', 'write',  # implemented on Win32 in rattle_win_rt.h
                     'openat', 'read', 'close', 'fstat', 'unlinkat', 'newfstatat', 'mkdir', 'rmdir', 'mkdirat', 'getcwd', 'getdents64', 'lseek', 'ftruncate', 'getrandom'}
+# Intrinsics mir2c refuses because nothing can reach them (checked against upstream 3237c149,
+# M4C): the lowering (compiler/lower/src/emitter/calls.rt, operation_named) never emits FunnelShl,
+# FunnelShr or Prefetch; it maps "fence", "offset" and "distance", but only core, alloc, os and std
+# may declare intrinsics and none of them declares those three (core's atomic::fence is a SeqCst
+# swap, lowered as Swap). ExposeProvenance / WithExposedProvenance are reachable: pointer <-> integer
+# casts (lower/src/emitter/values.rt cast) emit them.
+UNREACHABLE_INTRINSICS = {
+    'FunnelShl': 'never emitted by the lowering', 'FunnelShr': 'never emitted by the lowering',
+    'Prefetch': 'never emitted by the lowering',
+    'Fence': 'no library declares it', 'Offset': 'no library declares it', 'Distance': 'no library declares it',
+}
+INPUT_BOUNDS = 2001  # ItemId::input_bounds(): std::env's static, defined by the runtime (M4C)
 RT_VAL_BYTES = 128  # must match rattle_win_rt.h: larger aggregates are held by reference
 
 class Gen:
@@ -268,6 +280,8 @@ class Gen:
         if d[0] != 'ThreadLocal':
             raise Unsupported('item %s (%s) is a %s, not a thread local' % (hex(tid), name, d[0]))
         L = self.layout(d[2], self.prog.env((0, d[1]), ()))
+        # the loader aligns each thread's TLS block to 16 bytes only: a stricter alignment is met
+        # by over-allocating the slot and rounding its address up at each use (see generate)
         return (name, L.size, L.align)
 
     def func(self, fid):
@@ -869,6 +883,20 @@ class Gen:
             if name in ('RotateLeft', 'RotateRight') and cls not in ('1', '2', '4', '8'):
                 # upstream bitwise(): integers only; the amount may be any integer type
                 raise Unsupported('binary op %s on %r' % (name, rv[2]))
+            if name in ('Shl', 'Shr'):
+                # upstream shift_amount: the amount is of any integer type, so its width and sign
+                # go along (rt_shift); Strict needs 0 <= n < width, Wrapping reduces n mod width.
+                # Saturating/AnyNan are InvalidOperands upstream.
+                if cls not in ('1', '2', '4', '8') or mode not in ('Strict', 'Wrapping'):
+                    raise Unsupported('binary op %s(%s) on %r' % (name, mode, rv[2]))
+                bcls, bbits, bsigned = ty_info(self.local_type(rv[4], ctx), gterms)
+                if bcls not in ('1', '2', '4', '8', 'X'):
+                    raise Unsupported('binary op %s by a %r amount' % (name, bcls))
+                a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
+                b = self.operand_expr_setup(rv[4], ltypes, gterms, ind, 1)
+                self.emit('rt_shift(&l%d, %s, %d, %d, %d, %s, %s, %d, %d);' % (dst, BINOPS[name], MODE_INDEX[mode], bits or 64,
+                                                                           1 if signed else 0, a, b, bbits or 64, 1 if bsigned else 0), ind)
+                return
             if name in ('Eq', 'Ne', 'Lt', 'Le', 'Gt', 'Ge'):
                 pass
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
@@ -948,6 +976,11 @@ class Gen:
                 self.emit('rt_cast(&l%d, %d, %d, %d, %s);' % (dst, f[1] or 64, 1 if f[2] else 0, t[1] or 64, a), ind)
         elif k == 'StaticPointer':
             sid = rv[1]
+            if sid == INPUT_BOUNDS:
+                # std::env's `inputs()`: upstream's runtime defines _input_bounds (2001), never a
+                # crate; the Win32 start code fills rt_input_bounds (six pointers, read-only)
+                self.emit('rt_static_ptr(&l%d, rt_input_bounds, sizeof rt_input_bounds);' % dst, ind)
+                return
             if sid not in self.statics:
                 self.pull_static(sid)
             if sid not in self.statics:
@@ -974,12 +1007,17 @@ class Gen:
             self.emit('rt_static_ptr(&l%d, tb_%d, sizeof tb_%d);' % (dst, tid, tid), ind)
         elif k == 'ThreadLocalPointer':
             # upstream: each thread's first use allocates a zeroed block of the declared type's
-            # layout. M2 is single-threaded (docs/m2-design.md section 6), so every thread local
-            # is one zeroed, writable global of that size and alignment.
+            # layout. Each thread local is a __declspec(thread) array of that size and alignment:
+            # the loader gives every thread its own zero-filled copy (rattle_win_rt.h, M4C).
             tid = rv[1]
             if tid not in self.thread_locals:
                 self.thread_locals[tid] = self.thread_local_layout(tid)
-            self.emit('rt_static_ptr(&l%d, &tl_%x, sizeof tl_%x);' % (dst, tid, tid), ind)
+            _, size, align = self.thread_locals[tid]
+            if align > 16:
+                self.emit('rt_static_ptr(&l%d, (void*)(((uintptr_t)tl_%x + %d) & ~(uintptr_t)%d), %d);'
+                          % (dst, tid, align - 1, align - 1, max(size, 1)), ind)
+            else:
+                self.emit('rt_static_ptr(&l%d, &tl_%x, sizeof tl_%x);' % (dst, tid, tid), ind)
         elif k in ('SizeOf', 'AlignOf'):
             L = self.layout(rv[1], gterms)
             self.emit('rt_scalar(&l%d, %dULL);' % (dst, L.size if k == 'SizeOf' else L.align), ind)
@@ -1117,6 +1155,19 @@ class Gen:
                 # the address of a pointer, as a usize
                 p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
                 self.emit('rt_scalar(&l%d, rt_ptr(%s));' % (dst, p), ind)
+            elif intr[0] == 'ExposeProvenance':
+                # `pointer as integer` (lower/emitter/values.rt cast): the address as a usize; the
+                # exposure only matters to the interpreter's provenance model
+                if len(args) != 1:
+                    raise Unsupported('intrinsic %r: %d operands' % (intr, len(args)))
+                p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                self.emit('rt_scalar(&l%d, rt_ptr(%s));' % (dst, p), ind)
+            elif intr[0] == 'WithExposedProvenance':
+                # `integer as pointer`: a pointer to that address (real addresses on the native target)
+                if len(args) != 1:
+                    raise Unsupported('intrinsic %r: %d operands' % (intr, len(args)))
+                a = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                self.emit('rt_scalar(&l%d, rt_get_bits(%s)); l%d.addr = rt_get_bits(%s);' % (dst, a, dst, a), ind)
             elif intr[0] == 'WithAddr':
                 # with_addr(pointer, address): the pointer moved to that address
                 p = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
@@ -1193,14 +1244,36 @@ class Gen:
                     raise Unsupported('intrinsic %r: %d operands' % (intr, len(args)))
                 self.emit('rt_spin_loop(&l%d);' % dst, ind)
             elif intr[0] in ('Wait', 'Wake'):
-                # futex intrinsics; M2 is single-threaded (docs/m2-design.md §6): Wait(ptr, expected
-                # [, timeout_ns]) reads the word and returns at once (a futex wait may end early),
-                # Wake(ptr[, count]) wakes no one. Both evaluate their operands and return ().
+                # futex intrinsics (upstream _wait/_wake): Wait(word, expected[, timeout_ns]) sleeps
+                # while *word == expected (it may end early; a timeout of 0 yields), Wake(word[,
+                # count]) wakes the word's waiters (count is an upper bound: all may wake). ().
                 lo, hi = (2, 3) if intr[0] == 'Wait' else (1, 2)
                 if not lo <= len(args) <= hi:
                     raise Unsupported('intrinsic %r: %d operands' % (intr, len(args)))
                 argx = [self.operand_expr_setup(a, ltypes, gterms, ind, 8) for a in args]
-                self.emit('rt_futex_%s(&l%d, %s);' % (intr[0].lower(), dst, argx[0]), ind)
+                if intr[0] == 'Wait':
+                    self.emit('rt_futex_wait(&l%d, %s, %s, %d, %s);' % (dst, argx[0], argx[1], len(args) == 3,
+                                                                        argx[2] if len(args) == 3 else argx[1]), ind)
+                else:
+                    self.emit('rt_futex_wake(&l%d, %s);' % (dst, argx[0]), ind)
+            elif intr[0] == 'Spawn':
+                # Spawn(entry, argument, stack_size) -> bool started: a new thread runs
+                # entry(argument) -> () (upstream _spawn; rattle_win_rt.h rt_spawn). The entry is a
+                # FunctionPointer to an instance, so its C type is void (rv_t*, const rv_t*).
+                if len(args) != 3 or ltypes[dst][0] != 'b':
+                    raise Unsupported('intrinsic %r: %d operands into a %r local' % (intr, len(args), ltypes[dst][0]))
+                argx = [self.operand_expr_setup(a, ltypes, gterms, ind, 8) for a in args]
+                self.emit('rt_spawn(&l%d, %s, %s, %s);' % (dst, argx[0], argx[1], argx[2]), ind)
+            elif intr[0] == 'BlackBox':
+                # BlackBox(ty)(value) -> the value (upstream: identity; an optimizer barrier only)
+                if len(args) != 1:
+                    raise Unsupported('intrinsic %r: %d operands' % (intr, len(args)))
+                v = self.operand_expr_setup(args[0], ltypes, gterms, ind, 8)
+                self.emit('rt_copy(&l%d, %s);' % (dst, v), ind)
+            elif intr[0] in UNREACHABLE_INTRINSICS:
+                # kept refused: no program built on the prebuilt library can reach them, so no
+                # differential test could check a lowering (see UNREACHABLE_INTRINSICS)
+                raise Unsupported('intrinsic %r (%s)' % (intr, UNREACHABLE_INTRINSICS[intr[0]]))
             elif intr[0] == 'Transmute':
                 # Transmute(from, to): the operand's bytes reread at `to`; the sizes must match
                 Lf, Lt = self.layout(intr[1], gterms), self.layout(intr[2], gterms)
@@ -1341,8 +1414,10 @@ class Gen:
                           ', writable' if d[5] else ', addresses patched at startup' if relocs else ''))
             relocations += [(sid, off, expr) for off, expr in relocs]
         for tid, (name, size, align) in sorted(self.thread_locals.items()):
-            out.append('static __declspec(align(%d)) uint8_t tl_%x[%d]; /* thread local %s, zeroed */'
-                       % (max(align, 1), tid, max(size, 1), name))
+            over = align - 16 if align > 16 else 0  # room to round the address up (ThreadLocalPointer)
+            out.append('static __declspec(thread) __declspec(align(%d)) uint8_t tl_%x[%d]; /* thread local %s, zeroed per thread%s */'
+                       % (min(max(align, 1), 16), tid, max(size, 1) + over, name,
+                          ', aligned to %d at use' % align if over else ''))
         out.append('')
         for wit, tid in sorted(self.tables.items(), key=lambda kv: kv[1]):
             out.append('static const uint64_t tb_%d[1] = {%dULL}; /* table of %r */' % (tid, tid, wit))

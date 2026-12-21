@@ -1,0 +1,595 @@
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-appendvec/Cargo.toml antt/crates/antt-appendvec/Cargo.toml
+--- antt/crates/antt-appendvec/Cargo.toml	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-appendvec/Cargo.toml	2026-12-21 09:47:05.010580417 -0500
+@@ -11,5 +11,8 @@
+ [dependencies]
+ libc.workspace = true
+ 
++[target.'cfg(windows)'.dependencies]
++antt-winlibc = { path = "../antt-winlibc" }
++
+ [lints]
+ workspace = true
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-appendvec/src/reserve.rs antt/crates/antt-appendvec/src/reserve.rs
+--- antt/crates/antt-appendvec/src/reserve.rs	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-appendvec/src/reserve.rs	2026-12-21 09:47:05.037045762 -0500
+@@ -11,6 +11,9 @@
+ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ 
++#[cfg(windows)]
++use antt_winlibc as libc;
++
+ /// How much of the reservation is made writable at a time: large enough that the system call
+ /// is rare (one per 64 MiB written), small enough that commit charge tracks use.
+ const CHUNK: usize = 64 << 20;
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-elab/src/interface.rs antt/crates/antt-elab/src/interface.rs
+--- antt/crates/antt-elab/src/interface.rs	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-elab/src/interface.rs	2026-12-21 09:47:25.114282593 -0500
+@@ -17,10 +17,33 @@
+ use antt_formats::archive::{AGAIN, places, summed};
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::io::Read as _;
++#[cfg(unix)]
+ use std::os::unix::fs::FileExt as _;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex};
+ 
++/// Windows: `read_exact_at` of the unix `FileExt`, by position.
++#[cfg(windows)]
++trait ReadExactAt {
++    fn read_exact_at(&self, to: &mut [u8], at: u64) -> std::io::Result<()>;
++}
++
++#[cfg(windows)]
++impl ReadExactAt for std::fs::File {
++    fn read_exact_at(&self, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
++        use std::os::windows::fs::FileExt as _;
++        while !to.is_empty() {
++            match self.seek_read(to, at) {
++                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
++                Ok(n) => (to, at) = (&mut to[n..], at + n as u64),
++                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(())
++    }
++}
++
+ /// An interface as an [`Archive`]. Its sum is believed: each part has checksums of its own, to which it is held as it is read.
+ #[derive(Debug)]
+ pub struct Interface {
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-elab/src/session/below.rs antt/crates/antt-elab/src/session/below.rs
+--- antt/crates/antt-elab/src/session/below.rs	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-elab/src/session/below.rs	2026-12-21 09:47:32.014397573 -0500
+@@ -367,8 +367,15 @@
+     /// Whether each of `folders` is still the one at its path. A step replaces its folder by a rename ([`put_the_parts`]), and a new folder cannot take the inode of one that is held open, so
+     /// one that was replaced and made again is seen. `unheld`: the answer for one that could not be held open.
+     pub(crate) fn folders_have_stayed(&self, unheld: bool) -> bool {
++        #[cfg(unix)]
+         use std::os::unix::fs::MetadataExt as _;
++        // (Windows: the creation time of the folder stands for its inode; a folder made again has a new one)
++        #[cfg(windows)]
++        use std::os::windows::fs::MetadataExt as _;
++        #[cfg(unix)]
+         let number = |it: std::fs::Metadata| (it.dev(), it.ino());
++        #[cfg(windows)]
++        let number = |it: std::fs::Metadata| (0u64, it.creation_time());
+         (self.all.iter().zip(&*self.folders)).all(|(b, folder)| {
+             let now = || std::fs::metadata(b.dir.join(CARRIED)).ok().map(number);
+             let stayed =
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-meter/src/lib.rs antt/crates/antt-meter/src/lib.rs
+--- antt/crates/antt-meter/src/lib.rs	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-meter/src/lib.rs	2026-12-21 09:47:25.122596498 -0500
+@@ -150,7 +150,10 @@
+ 
+ /// Reads `file` from its start into `text`, and says how many bytes came.
+ fn said(file: &File, text: &mut [u8]) -> Option<usize> {
+-    std::os::unix::fs::FileExt::read_at(file, text, 0).ok()
++    #[cfg(unix)]
++    return std::os::unix::fs::FileExt::read_at(file, text, 0).ok();
++    #[cfg(windows)]
++    return std::os::windows::fs::FileExt::seek_read(file, text, 0).ok();
+ }
+ 
+ fn number(file: &File) -> Option<u64> {
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-process-sys/Cargo.toml antt/crates/antt-process-sys/Cargo.toml
+--- antt/crates/antt-process-sys/Cargo.toml	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-process-sys/Cargo.toml	2026-12-21 09:47:05.018682106 -0500
+@@ -11,5 +11,8 @@
+ [dependencies]
+ libc.workspace = true
+ 
++[target.'cfg(windows)'.dependencies]
++antt-winlibc = { path = "../antt-winlibc" }
++
+ [lints]
+ workspace = true
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-process-sys/src/lib.rs antt/crates/antt-process-sys/src/lib.rs
+--- antt/crates/antt-process-sys/src/lib.rs	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-process-sys/src/lib.rs	2026-12-21 09:47:51.704869243 -0500
+@@ -7,6 +7,9 @@
+ #![allow(unsafe_code)]
+ #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+ 
++#[cfg(windows)]
++use antt_winlibc as libc;
++
+ /// End this process NOW with `code`: no destructors, no atexit handlers, no flushing beyond what
+ /// the caller did. For a thread that must end the whole process (the watcher of what the process holds).
+ pub fn exit_now(code: u8) -> ! {
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-values/Cargo.toml antt/crates/antt-values/Cargo.toml
+--- antt/crates/antt-values/Cargo.toml	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-values/Cargo.toml	2026-12-21 09:47:05.025702729 -0500
+@@ -25,5 +25,8 @@
+ name = "antt_values_places"
+ path = "tests/places.rs"
+ 
++[target.'cfg(windows)'.dependencies]
++antt-winlibc = { path = "../antt-winlibc" }
++
+ [lints]
+ workspace = true
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-values/src/raw.rs antt/crates/antt-values/src/raw.rs
+--- antt/crates/antt-values/src/raw.rs	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-values/src/raw.rs	2026-12-21 09:47:05.040047156 -0500
+@@ -14,6 +14,9 @@
+ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+ use std::sync::{Arc, Mutex};
+ 
++#[cfg(windows)]
++use antt_winlibc as libc;
++
+ /// The bytes that the process may map: of address space, or of data if that is less.
+ pub fn address_space() -> usize {
+     let most = [libc::RLIMIT_AS, libc::RLIMIT_DATA].map(|of| {
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-winlibc/Cargo.toml antt/crates/antt-winlibc/Cargo.toml
+--- antt/crates/antt-winlibc/Cargo.toml	1969-12-31 19:00:00.000000000 -0500
++++ antt/crates/antt-winlibc/Cargo.toml	2026-12-21 09:47:05.003877891 -0500
+@@ -0,0 +1,11 @@
++# Windows bridge only: not part of upstream antt.
++[package]
++name = "antt-winlibc"
++edition.workspace = true
++publish.workspace = true
++
++# The libc calls that antt's crates make, for Windows (the whole crate is empty elsewhere).
++[dependencies]
++
++[lints]
++workspace = true
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-winlibc/src/lib.rs antt/crates/antt-winlibc/src/lib.rs
+--- antt/crates/antt-winlibc/src/lib.rs	1969-12-31 19:00:00.000000000 -0500
++++ antt/crates/antt-winlibc/src/lib.rs	2026-12-21 09:47:40.382158286 -0500
+@@ -0,0 +1,301 @@
++// Windows bridge only: not part of upstream antt.
++
++//! The few `libc` calls that antt's crates make, for `x86_64-pc-windows-msvc`, with the names, types and
++//! return values that `libc` has on Linux, so that a crate adds `use antt_winlibc as libc;` for Windows
++//! and its code stays as it is.
++//!
++//! Memory: `mmap` of `PROT_NONE` is `VirtualAlloc(MEM_RESERVE)`, and `mprotect` to read and write commits it.
++//! A read-write `mmap` with `MAP_NORESERVE` (a table whose pages are "committed as they are touched",
++//! which Linux gives for free) reserves the range, and a vectored exception handler commits a chunk of it at
++//! the first access to a page of it. `munmap` releases a whole mapping only, which is how antt uses it.
++//! `madvise` does nothing and says so (-1), which antt takes as "the pages were not given back" and zeroes them
++//! by hand. There are no resource limits: `getrlimit` says unlimited.
++//!
++//! No `windows-sys`: antt's lock file has none, so the dozen kernel32 functions are declared here.
++#![cfg(windows)]
++#![allow(unsafe_code)]
++#![allow(non_camel_case_types, non_upper_case_globals, clippy::missing_safety_doc)]
++#![deny(unsafe_op_in_unsafe_fn)]
++
++use std::sync::Once;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++pub use core::ffi::{c_int, c_long, c_void};
++pub type c_ulong = u64;
++pub type size_t = usize;
++pub type off_t = i64;
++pub type pid_t = i32;
++pub type sighandler_t = usize;
++
++pub const ENOMEM: c_int = 8; // ERROR_NOT_ENOUGH_MEMORY, what GetLastError says of a refused reservation
++pub const EPERM: c_int = 5; // ERROR_ACCESS_DENIED
++pub const STDERR_FILENO: c_int = 2;
++
++pub const PROT_NONE: c_int = 0;
++pub const PROT_READ: c_int = 1;
++pub const PROT_WRITE: c_int = 2;
++pub const MAP_PRIVATE: c_int = 0x02;
++pub const MAP_ANONYMOUS: c_int = 0x20;
++pub const MAP_ANON: c_int = MAP_ANONYMOUS;
++pub const MAP_NORESERVE: c_int = 0x4000;
++pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
++pub const MADV_FREE: c_int = 8;
++pub const MADV_DONTNEED: c_int = 4;
++pub const _SC_PAGESIZE: c_int = 30;
++
++pub const RLIMIT_AS: c_int = 9;
++pub const RLIMIT_DATA: c_int = 2;
++pub const RLIM_INFINITY: u64 = !0;
++
++pub const SIGABRT: c_int = 22;
++pub const SIG_DFL: sighandler_t = 0;
++pub const SIG_ERR: sighandler_t = !0;
++
++#[repr(C)]
++pub struct rlimit {
++    pub rlim_cur: u64,
++    pub rlim_max: u64,
++}
++
++#[repr(C)]
++struct MemoryBasicInformation {
++    base_address: *mut c_void,
++    allocation_base: *mut c_void,
++    allocation_protect: u32,
++    partition_id: u16,
++    region_size: usize,
++    state: u32,
++    protect: u32,
++    kind: u32,
++}
++
++#[repr(C)]
++struct ExceptionRecord {
++    code: u32,
++    flags: u32,
++    record: *mut ExceptionRecord,
++    address: *mut c_void,
++    parameters: u32,
++    information: [usize; 15],
++}
++
++#[repr(C)]
++struct ExceptionPointers {
++    record: *mut ExceptionRecord,
++    context: *mut c_void,
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn VirtualAlloc(at: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
++    fn VirtualFree(at: *mut c_void, size: usize, kind: u32) -> i32;
++    fn VirtualQuery(at: *const c_void, out: *mut MemoryBasicInformation, size: usize) -> usize;
++    fn AddVectoredExceptionHandler(
++        first: u32,
++        handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
++    ) -> *mut c_void;
++    fn TerminateProcess(process: isize, code: u32) -> i32;
++    fn GetCurrentProcess() -> isize;
++    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
++    fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
++    fn CloseHandle(handle: isize) -> i32;
++    fn SetLastError(code: u32);
++}
++
++/// The C runtime that Rust's std links on this target.
++mod crt {
++    use super::{c_int, c_void, sighandler_t};
++    unsafe extern "C" {
++        pub fn signal(sig: c_int, handler: sighandler_t) -> sighandler_t;
++        pub fn raise(sig: c_int) -> c_int;
++        pub fn _write(fd: c_int, buffer: *const c_void, count: u32) -> c_int;
++        pub fn _exit(code: c_int) -> !;
++    }
++}
++
++const MEM_COMMIT: u32 = 0x1000;
++const MEM_RESERVE: u32 = 0x2000;
++const MEM_RELEASE: u32 = 0x8000;
++const PAGE_NOACCESS: u32 = 0x01;
++const PAGE_READWRITE: u32 = 0x04;
++const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
++const CONTINUE_EXECUTION: i32 = -1;
++const CONTINUE_SEARCH: i32 = 0;
++const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
++const STILL_ACTIVE: u32 = 259;
++const ERROR_INVALID_PARAMETER: u32 = 87;
++/// What the handler commits at a time, aligned: 256 KiB.
++const CHUNK: usize = 1 << 18;
++
++/// The ranges that are read-write but only reserved, until touched. A slot is free at 0, taken at 1 while its
++/// length is written, and holds its start once it is complete.
++const SLOTS: usize = 8192;
++static STARTS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
++static LENS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
++static HANDLER: Once = Once::new();
++
++fn watch(start: usize, len: usize) -> bool {
++    HANDLER.call_once(|| {
++        // SAFETY: a handler that commits only inside the ranges that this file registered.
++        unsafe { AddVectoredExceptionHandler(1, commit_on_touch) };
++    });
++    for slot in 0..SLOTS {
++        if STARTS[slot].compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
++            LENS[slot].store(len, Ordering::Relaxed);
++            STARTS[slot].store(start, Ordering::Release);
++            return true;
++        }
++    }
++    false
++}
++
++fn unwatch(start: usize) {
++    for slot in 0..SLOTS {
++        if STARTS[slot].load(Ordering::Acquire) == start {
++            STARTS[slot].store(0, Ordering::Release);
++            return;
++        }
++    }
++}
++
++unsafe extern "system" fn commit_on_touch(info: *mut ExceptionPointers) -> i32 {
++    // SAFETY: Windows passes valid pointers to a handler.
++    let record = unsafe { &*(*info).record };
++    if record.code != STATUS_ACCESS_VIOLATION || record.parameters < 2 {
++        return CONTINUE_SEARCH;
++    }
++    let at = record.information[1];
++    for slot in 0..SLOTS {
++        let start = STARTS[slot].load(Ordering::Acquire);
++        if start > 1 && at >= start && at - start < LENS[slot].load(Ordering::Relaxed) {
++            let end = start + LENS[slot].load(Ordering::Relaxed);
++            let from = (at & !(CHUNK - 1)).max(start);
++            let to = ((at | (CHUNK - 1)) + 1).min(end);
++            // SAFETY: committing pages inside a range that this file reserved; committing a page that is
++            // already committed (another thread was first) changes nothing.
++            let p = unsafe { VirtualAlloc(from as *mut c_void, to - from, MEM_COMMIT, PAGE_READWRITE) };
++            return if p.is_null() { CONTINUE_SEARCH } else { CONTINUE_EXECUTION };
++        }
++    }
++    CONTINUE_SEARCH
++}
++
++pub unsafe fn mmap(
++    at: *mut c_void,
++    len: size_t,
++    prot: c_int,
++    flags: c_int,
++    _fd: c_int,
++    _offset: off_t,
++) -> *mut c_void {
++    let lazy = prot == (PROT_READ | PROT_WRITE) && flags & MAP_NORESERVE != 0;
++    let (kind, protect) = match (prot, lazy) {
++        (PROT_NONE, _) => (MEM_RESERVE, PAGE_NOACCESS),
++        (_, true) => (MEM_RESERVE, PAGE_READWRITE),
++        _ => (MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE),
++    };
++    // An address is a hint, as on Linux without MAP_FIXED: if it is taken, the system chooses.
++    // SAFETY: a fresh allocation.
++    let mut p = unsafe { VirtualAlloc(at, len, kind, protect) };
++    if p.is_null() && !at.is_null() {
++        // SAFETY: as above.
++        p = unsafe { VirtualAlloc(std::ptr::null_mut(), len, kind, protect) };
++    }
++    if p.is_null() {
++        return MAP_FAILED;
++    }
++    if lazy && !watch(p as usize, len) {
++        // SAFETY: the whole of what was reserved just now; with no room to watch it, it is committed at once.
++        let all = unsafe { VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE) };
++        if all.is_null() {
++            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
++            return MAP_FAILED;
++        }
++    }
++    p
++}
++
++pub unsafe fn mprotect(at: *mut c_void, len: size_t, prot: c_int) -> c_int {
++    if prot & PROT_WRITE == 0 {
++        return 0;
++    }
++    // SAFETY: commits inside what the caller reserved.
++    let p = unsafe { VirtualAlloc(at, len, MEM_COMMIT, PAGE_READWRITE) };
++    if p.is_null() { -1 } else { 0 }
++}
++
++pub unsafe fn munmap(at: *mut c_void, _len: size_t) -> c_int {
++    unwatch(at as usize);
++    // SAFETY: antt unmaps what it mapped, whole; Windows releases a reservation only whole.
++    if unsafe { VirtualFree(at, 0, MEM_RELEASE) } != 0 { 0 } else { -1 }
++}
++
++/// Windows has no counterpart that antt can use; -1 says the pages were not given back.
++pub unsafe fn madvise(_at: *mut c_void, _len: size_t, _how: c_int) -> c_int {
++    -1
++}
++
++pub unsafe fn sysconf(_name: c_int) -> c_long {
++    4096
++}
++
++pub unsafe fn getrlimit(_resource: c_int, limit: *mut rlimit) -> c_int {
++    // SAFETY: the caller's.
++    unsafe {
++        (*limit).rlim_cur = RLIM_INFINITY;
++        (*limit).rlim_max = RLIM_INFINITY;
++    }
++    0
++}
++
++pub unsafe fn _exit(code: c_int) -> ! {
++    // SAFETY: ends the process at once, with no handlers and no flushing.
++    unsafe {
++        TerminateProcess(GetCurrentProcess(), code as u32);
++        crt::_exit(code)
++    }
++}
++
++pub unsafe fn signal(sig: c_int, handler: sighandler_t) -> sighandler_t {
++    // SAFETY: the caller's.
++    unsafe { crt::signal(sig, handler) }
++}
++
++pub unsafe fn raise(sig: c_int) -> c_int {
++    // SAFETY: the caller's.
++    unsafe { crt::raise(sig) }
++}
++
++pub unsafe fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize {
++    // SAFETY: the caller's.
++    unsafe { crt::_write(fd, buffer, count as u32) as isize }
++}
++
++/// There are no process groups.
++pub unsafe fn tcgetpgrp(_fd: c_int) -> pid_t {
++    -1
++}
++
++pub unsafe fn getpgrp() -> pid_t {
++    0
++}
++
++/// 0 if the process exists (signal 0), else -1 with the error set (`EPERM`: it exists, and may not be asked).
++pub unsafe fn kill(pid: pid_t, _signal: c_int) -> c_int {
++    // SAFETY: handles are opened and closed here.
++    unsafe {
++        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
++        if process == 0 {
++            return -1; // the error is OpenProcess's: access denied means that it exists
++        }
++        let mut code = 0u32;
++        let known = GetExitCodeProcess(process, &mut code) != 0;
++        CloseHandle(process);
++        if known && code == STILL_ACTIVE {
++            0
++        } else {
++            SetLastError(ERROR_INVALID_PARAMETER);
++            -1
++        }
++    }
++}
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/kernels/judge/Cargo.toml antt/kernels/judge/Cargo.toml
+--- antt/kernels/judge/Cargo.toml	2026-12-17 13:59:25.000000000 -0500
++++ antt/kernels/judge/Cargo.toml	2026-12-21 09:47:05.031130723 -0500
+@@ -34,5 +34,8 @@
+ name = "antt_judge_sessions"
+ path = "tests/sessions.rs"
+ 
++[target.'cfg(windows)'.dependencies]
++antt-winlibc = { path = "../../crates/antt-winlibc" }
++
+ [lints]
+ workspace = true
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/kernels/judge/src/raw.rs antt/kernels/judge/src/raw.rs
+--- antt/kernels/judge/src/raw.rs	2026-12-17 13:59:25.000000000 -0500
++++ antt/kernels/judge/src/raw.rs	2026-12-21 09:47:05.042513694 -0500
+@@ -13,6 +13,9 @@
+ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+ use std::sync::{Arc, Mutex};
+ 
++#[cfg(windows)]
++use antt_winlibc as libc;
++
+ #[cfg(test)]
+ mod tests;
+ 
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/bootstrap/image-win/Cargo.toml rattle/bootstrap/image-win/Cargo.toml
+--- rattle/bootstrap/image-win/Cargo.toml	1969-12-31 19:00:00.000000000 -0500
++++ rattle/bootstrap/image-win/Cargo.toml	2026-12-21 10:27:15.420749598 -0500
+@@ -0,0 +1,28 @@
++# antt and the facade over it as one static library for x86_64-pc-windows-msvc.
++# The Windows counterpart of ../image: it has the same `#[no_mangle] extern "C"` shims (antt.shims, from
++# `rattle shims`) and no `main`, no musl memory functions and no allocator of its own.
++
++[package]
++name = "antt-bridge"
++edition = "2024"
++publish = false
++
++[lib]
++path = "lib.rs"
++crate-type = ["staticlib"]
++
++[[bin]]
++name = "smoke-linux"
++path = "smoke-linux.rs"
++
++[dependencies]
++antt-facade = { path = "../../compiler/antt-facade" }
++
++[workspace]
++
++[profile.release]
++lto = "fat"
++codegen-units = 1
++# antt requires these two of any workspace that links it.
++overflow-checks = true
++package.antt-appendvec.debug-assertions = true
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/bootstrap/image-win/lib.rs rattle/bootstrap/image-win/lib.rs
+--- rattle/bootstrap/image-win/lib.rs	1969-12-31 19:00:00.000000000 -0500
++++ rattle/bootstrap/image-win/lib.rs	2026-12-21 09:42:50.863521251 -0500
+@@ -0,0 +1,5 @@
++//! The shims that the compiler's C calls, over antt, as a static library for Windows.
++//! `antt.shims` is what `rattle shims` writes for the `antt` crate of the compiler.
++
++#[path = "antt.shims"]
++mod shims;
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/compiler/antt-facade/Cargo.toml rattle/compiler/antt-facade/Cargo.toml
+--- rattle/compiler/antt-facade/Cargo.toml	1969-12-31 19:00:00.000000000 -0500
++++ rattle/compiler/antt-facade/Cargo.toml	2026-12-21 09:42:50.855970897 -0500
+@@ -0,0 +1,16 @@
++# Windows bridge only: upstream builds this crate with Bazel, and with the image's Cargo.toml.
++[package]
++name = "antt-facade"
++edition = "2024"
++publish = false
++
++[lib]
++path = "src/lib.rs"
++
++[dependencies]
++antt-elab = { path = "../../../antt/crates/antt-elab" }
++antt-meter = { path = "../../../antt/crates/antt-meter" }
++antt-native = { path = "../../../antt/crates/antt-native" }
++antt-process-sys = { path = "../../../antt/crates/antt-process-sys" }
++antt-terms = { path = "../../../antt/crates/antt-terms" }
++antt-text = { path = "../../../antt/crates/antt-text" }
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/compiler/antt-facade/src/interface.rs rattle/compiler/antt-facade/src/interface.rs
+--- rattle/compiler/antt-facade/src/interface.rs	2026-12-17 13:59:25.000000000 -0500
++++ rattle/compiler/antt-facade/src/interface.rs	2026-12-21 10:00:19.679472830 -0500
+@@ -20,6 +20,7 @@
+ use std::io;
+ use std::io::Read;
+ use std::ops::Range;
++#[cfg(unix)]
+ use std::os::unix::fs::FileExt;
+ use std::sync::Arc;
+ use std::sync::atomic::AtomicBool;
+@@ -27,6 +28,31 @@
+ use std::thread::Builder;
+ use std::thread::JoinHandle;
+ 
++/// Windows: `read_exact_at` of the unix `FileExt`, by position.
++#[cfg(windows)]
++trait FileExt {
++    fn read_exact_at(&self, to: &mut [u8], at: u64) -> io::Result<()>;
++}
++
++#[cfg(windows)]
++impl FileExt for File {
++    fn read_exact_at(&self, mut to: &mut [u8], mut at: u64) -> io::Result<()> {
++        use std::os::windows::fs::FileExt as _;
++        while !to.is_empty() {
++            match self.seek_read(to, at) {
++                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
++                Ok(n) => {
++                    let rest = to;
++                    (to, at) = (&mut rest[n..], at + n as u64);
++                }
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(())
++    }
++}
++
+ use antt_elab::session::Archive;
+ use antt_elab::session::FileBelow;
+ use antt_elab::session::Lent;

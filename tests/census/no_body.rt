@@ -1,0 +1,22 @@
+// H0 census fixture: two calls of functions that have no body anywhere (foreign declarations no
+// crate or library .rtb defines), each in its own function. This is the refusal Stage-1 meets: the
+// compiler's calls into antt's facade, which the antt C-ABI bridge defines at link time (M4C; the
+// first fixture's f64 and u128 cases are lowered since M4A/M4B). In normal mode mir2c stops at the
+// first refusal (exit 3) and names only one of them; in --census mode it must keep going and report
+// both. The program itself is never built or run by the census test.
+#![dialect(Rust)]
+
+unsafe extern "C" {
+    fn ext_first(x: u64) -> u64;
+    fn ext_second(x: u64) -> u64;
+}
+
+fn first_case() -> bool { unsafe { ext_first(3) == 4 } }
+fn second_case() -> bool { unsafe { ext_second(5) == 6 } }
+
+fn main() {
+    let mut r = 0;
+    if first_case() { r |= 1; }
+    if second_case() { r |= 2; }
+    std::process::exit(r);
+}

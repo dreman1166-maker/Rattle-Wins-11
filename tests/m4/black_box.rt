@@ -1,0 +1,52 @@
+// M4C: std::hint::black_box, which core lowers to the BlackBox intrinsic (upstream: identity).
+// The value must come back unchanged at every class mir2c has: integers of 8..128 bits, bool,
+// f32/f64 (a NaN payload and -0.0 by their bits), a raw pointer, a small struct, and an array
+// larger than an inline value (held by reference and copied into the destination's own buffer,
+// so a later change to the source does not show through). Exit 210 if all checks hold, else the
+// number of the first failing check.
+#![dialect(Rust)]
+use std::hint::black_box;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Small {
+    a: u16,
+    b: i64,
+    c: bool,
+}
+
+#[inline(never)]
+fn check(first: &mut u32, n: u32, ok: bool) {
+    if !ok && *first == 0 {
+        *first = n;
+    }
+}
+
+fn main() {
+    let mut f = 0;
+    check(&mut f, 1, black_box(0xa5u8) == 0xa5);
+    check(&mut f, 2, black_box(-12345i16) == -12345);
+    check(&mut f, 3, black_box(0xdead_beefu32) == 0xdead_beef);
+    check(&mut f, 4, black_box(i64::MIN) == i64::MIN);
+    check(&mut f, 5, black_box(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128) == 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+    check(&mut f, 6, black_box(i128::MIN + 7) == i128::MIN + 7);
+    check(&mut f, 7, black_box(true) && !black_box(false));
+    check(&mut f, 8, black_box(f64::from_bits(0x7ff8_0000_0000_beef)).to_bits() == 0x7ff8_0000_0000_beef);
+    check(&mut f, 9, black_box(-0.0f32).to_bits() == 0x8000_0000);
+    let x = 77u32;
+    let p = black_box(&x as *const u32);
+    check(&mut f, 10, p == &x as *const u32 && unsafe { *p } == 77);
+    let s = Small { a: 9, b: -3, c: true };
+    check(&mut f, 11, black_box(s) == s);
+    let mut big = [0u64; 40];
+    let mut i = 0;
+    while i < 40 {
+        big[i] = (i as u64) * 0x0101_0101 + 3;
+        i += 1;
+    }
+    let copy = black_box(big);
+    big[5] = 0;
+    check(&mut f, 12, copy[5] == 5 * 0x0101_0101 + 3 && copy[39] == 39 * 0x0101_0101 + 3 && big[5] == 0);
+    let r = black_box(&big);
+    check(&mut f, 13, r[5] == 0 && r[6] == 6 * 0x0101_0101 + 3);
+    std::process::exit(if f == 0 { 210 } else { f as i32 });
+}

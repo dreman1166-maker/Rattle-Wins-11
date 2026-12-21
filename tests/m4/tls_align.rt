@@ -1,0 +1,117 @@
+// M4C: thread locals aligned above 16 bytes. The Windows loader aligns each thread's TLS block
+// to 16 only, so mir2c over-allocates the slot and rounds the address up at each use. Checks the
+// alignment and per-thread independence of 32-, 64- and 4096-byte-aligned thread locals in the
+// main thread and in spawned threads, next to an ordinary one. Prints one line per part, then
+// exits 210 if all checks hold, else the number of the first failing check.
+#![dialect(Rust)]
+use std::cell::Cell;
+
+#[repr(align(32))]
+#[derive(Clone, Copy)]
+struct A32 { v: u64 }
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct A64 { v: u64, w: [u8; 100] }
+#[repr(align(4096))]
+#[derive(Clone, Copy)]
+struct A4K { v: u32 }
+
+thread_local! {
+    static PLAIN: Cell<u8> = Cell::new(7);
+    static T32: Cell<A32> = Cell::new(A32 { v: 32 });
+    static T64: Cell<A64> = Cell::new(A64 { v: 64, w: [1; 100] });
+    static T4K: Cell<A4K> = Cell::new(A4K { v: 4096 });
+}
+
+#[inline(never)]
+fn addrs() -> (usize, usize, usize) {
+    let a = T32.with(|c| c as *const Cell<A32> as usize);
+    let b = T64.with(|c| c as *const Cell<A64> as usize);
+    let d = T4K.with(|c| c as *const Cell<A4K> as usize);
+    (a, b, d)
+}
+
+#[inline(never)]
+fn aligned() -> bool {
+    let (a, b, d) = addrs();
+    a % 32 == 0 && b % 64 == 0 && d % 4096 == 0
+}
+
+// set every thread local from `k`, then read them back as one number
+#[inline(never)]
+fn bump(k: u64) -> u64 {
+    PLAIN.with(|c| c.set(c.get().wrapping_add(k as u8)));
+    T32.with(|c| c.set(A32 { v: c.get().v + k }));
+    T64.with(|c| { let mut x = c.get(); x.v += 2 * k; x.w[99] = k as u8; c.set(x) });
+    T4K.with(|c| c.set(A4K { v: c.get().v + 3 * k as u32 }));
+    PLAIN.with(|c| c.get() as u64)
+        + T32.with(|c| c.get().v)
+        + T64.with(|c| { let x = c.get(); x.v + x.w[0] as u64 + x.w[99] as u64 })
+        + T4K.with(|c| c.get().v as u64)
+}
+
+#[inline(never)]
+fn check(first: &mut u32, n: u32, ok: bool) {
+    if !ok && *first == 0 {
+        *first = n;
+    }
+}
+
+fn main() {
+    let mut f = 0;
+
+    // 1. main thread: aligned, initial values
+    check(&mut f, 1, aligned());
+    let m = bump(0);
+    println!("main {} {}", aligned(), m);
+    check(&mut f, 2, m == 7 + 32 + 64 + 1 + 0 + 4096);
+
+    // 2. main thread changes its copies
+    let m2 = bump(5);
+    println!("main2 {}", m2);
+    check(&mut f, 3, m2 == 12 + 37 + 74 + 1 + 5 + 4111);
+
+    // 3. spawned threads: own aligned copies, starting from the initial values
+    let mut hs = Vec::new();
+    let mut k = 1u64;
+    while k <= 6 {
+        hs.push(std::thread::spawn(move || {
+            let ok = aligned();
+            let first = bump(0);
+            let second = bump(k);
+            (ok, first, second)
+        }));
+        k += 1;
+    }
+    let mut sum = 0u64;
+    let mut all = true;
+    let mut k = 1u64;
+    for h in hs {
+        let (ok, first, second) = h.join().unwrap();
+        all = all && ok && first == 4200;
+        check(&mut f, 3 + k as u32, second == 4200 + 7 * k + k);
+        sum += second;
+        k += 1;
+    }
+    println!("threads {} {}", all, sum);
+    check(&mut f, 10, all);
+
+    // 4. the main thread's copies are untouched by the threads
+    let m3 = bump(0);
+    println!("main3 {}", m3);
+    check(&mut f, 11, m3 == m2 - 5); // bump(0) clears T64.w[99] again
+
+    // 5. pointer -> integer -> pointer (ExposeProvenance, WithExposedProvenance) reads the slot
+    let (_, b, _) = addrs();
+    let back = b as *const Cell<A64>;
+    let v = unsafe { (*back).get().v };
+    println!("roundtrip {}", v);
+    check(&mut f, 12, v == 74);
+
+    if f == 0 {
+        println!("ok");
+        std::process::exit(210);
+    }
+    println!("fail {}", f);
+    std::process::exit(f as i32);
+}

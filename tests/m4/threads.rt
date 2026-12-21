@@ -1,0 +1,218 @@
+// M4C: threads on Windows MSVC. Spawn (rt_spawn: CreateThread), join through std's futex
+// (Wait/Wake: rt_futex_wait/wake on SRW-lock buckets), atomics under contention, Mutex, Barrier,
+// scoped threads borrowing the stack, thread::join, and thread locals that are per thread
+// (__declspec(thread)). Every result is deterministic: it does not depend on scheduling.
+// Prints one line per part, then exits 210 if all checks hold, else the number of the first
+// failing check.
+#![dialect(Rust)]
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+
+thread_local! {
+    static TL: Cell<u64> = Cell::new(0);
+}
+
+#[inline(never)]
+fn work(id: u64) -> u64 {
+    let mut s = 0u64;
+    let mut i = 0u64;
+    while i < 20000 {
+        s = s.wrapping_mul(31).wrapping_add(i.wrapping_mul(id) ^ (i >> 3));
+        i += 1;
+    }
+    s
+}
+
+#[inline(never)]
+fn check(first: &mut u32, n: u32, ok: bool) {
+    if !ok && *first == 0 {
+        *first = n;
+    }
+}
+
+fn main() {
+    let mut f = 0;
+
+    // 1. spawn eight threads, each returning a value; join them in order
+    let mut handles = Vec::new();
+    let mut id = 1u64;
+    while id <= 8 {
+        handles.push(std::thread::spawn(move || work(id)));
+        id += 1;
+    }
+    let mut total = 0u64;
+    for h in handles {
+        total = total.wrapping_add(h.join().unwrap());
+    }
+    let mut seq = 0u64;
+    let mut id = 1u64;
+    while id <= 8 {
+        seq = seq.wrapping_add(work(id));
+        id += 1;
+    }
+    check(&mut f, 1, total == seq);
+    println!("spawn {}", total == seq);
+
+    // 2. a shared counter under contention: fetch_add from eight threads
+    let counter = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+    let mut t = 0;
+    while t < 8 {
+        let c = counter.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut k = 0;
+            while k < 25000 {
+                c.fetch_add(1, Ordering::SeqCst);
+                k += 1;
+            }
+        }));
+        t += 1;
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let n = counter.load(Ordering::SeqCst);
+    check(&mut f, 2, n == 200000);
+    println!("atomic {}", n);
+
+    // 3. compare_exchange as a spin lock guarding a plain (non-atomic) counter
+    let lock = Arc::new(AtomicU32::new(0));
+    let plain = Arc::new(Mutex::new(0u64));
+    let cas_total = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    let mut t = 0;
+    while t < 4 {
+        let l = lock.clone();
+        let ct = cas_total.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut k = 0;
+            while k < 5000 {
+                while l.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                    std::hint::spin_loop();
+                }
+                let v = ct.load(Ordering::Relaxed);
+                ct.store(v + 1, Ordering::Relaxed);
+                l.store(0, Ordering::Release);
+                k += 1;
+            }
+        }));
+        t += 1;
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let c = cas_total.load(Ordering::SeqCst);
+    check(&mut f, 3, c == 20000);
+    println!("cas {}", c);
+
+    // 4. a Mutex<Vec<u64>> filled by six threads, then sorted
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let mut handles = Vec::new();
+    let mut t = 0u64;
+    while t < 6 {
+        let s = shared.clone();
+        let p = plain.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut k = 0u64;
+            while k < 200 {
+                s.lock().unwrap().push(t * 1000 + k);
+                *p.lock().unwrap() += k;
+                k += 1;
+            }
+        }));
+        t += 1;
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let mut v = shared.lock().unwrap().clone();
+    v.sort();
+    let mut sorted_ok = v.len() == 1200;
+    let mut i = 0;
+    while sorted_ok && i < v.len() {
+        let want = (i as u64 / 200) * 1000 + (i as u64 % 200);
+        if v[i] != want {
+            sorted_ok = false;
+        }
+        i += 1;
+    }
+    let psum = *plain.lock().unwrap();
+    check(&mut f, 4, sorted_ok);
+    check(&mut f, 5, psum == 6 * (199 * 200 / 2));
+    println!("mutex {} {} {}", v.len(), sorted_ok, psum);
+
+    // 5. thread locals are per thread: each thread sees its own zero-initialized copy
+    TL.with(|c| c.set(99));
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    let mut t = 1u64;
+    while t <= 4 {
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let before = TL.with(|c| c.get());
+            TL.with(|c| c.set(t * 11));
+            b.wait();
+            std::thread::yield_now();
+            let after = TL.with(|c| c.get());
+            before == 0 && after == t * 11
+        }));
+        t += 1;
+    }
+    let mut all = true;
+    for h in handles {
+        if !h.join().unwrap() {
+            all = false;
+        }
+    }
+    let main_tl = TL.with(|c| c.get());
+    check(&mut f, 6, all);
+    check(&mut f, 7, main_tl == 99);
+    println!("thread_local {} {}", all, main_tl);
+
+    // 6. scoped threads borrowing a stack array, each summing its own quarter
+    let data: [u64; 64] = {
+        let mut a = [0u64; 64];
+        let mut i = 0;
+        while i < 64 {
+            a[i] = (i as u64) * (i as u64) + 7;
+            i += 1;
+        }
+        a
+    };
+    let sums = std::thread::scope(|s| {
+        let h0 = s.spawn(|| data[0..16].iter().sum::<u64>());
+        let h1 = s.spawn(|| data[16..32].iter().sum::<u64>());
+        let h2 = s.spawn(|| data[32..48].iter().sum::<u64>());
+        let h3 = s.spawn(|| data[48..64].iter().sum::<u64>());
+        h0.join().unwrap() + h1.join().unwrap() + h2.join().unwrap() + h3.join().unwrap()
+    });
+    let mut want = 0u64;
+    let mut i = 0;
+    while i < 64 {
+        want += data[i];
+        i += 1;
+    }
+    check(&mut f, 8, sums == want);
+    println!("scope {}", sums);
+
+    // 7. thread::join runs two closures, the second on another thread
+    let (a, b) = std::thread::join(|| work(3), || work(5));
+    check(&mut f, 9, a == work(3) && b == work(5));
+    println!("join {}", a == work(3) && b == work(5));
+
+    // 8. nested spawns: a thread that spawns and joins threads of its own
+    let outer = std::thread::spawn(|| {
+        let inner: Vec<_> = (0..3u64).map(|k| std::thread::spawn(move || k * k + 1)).collect();
+        let mut s = 0u64;
+        for h in inner {
+            s += h.join().unwrap();
+        }
+        s
+    });
+    let nested = outer.join().unwrap();
+    check(&mut f, 10, nested == 1 + 2 + 5);
+    println!("nested {}", nested);
+
+    std::process::exit(if f == 0 { 210 } else { f as i32 });
+}

@@ -18,8 +18,19 @@ foreach ($t in Get-ChildItem (Join-Path $PSScriptRoot "$Suite\$Filter.rt")) {
     $rows += [pscustomobject]@{ test = $name; result = 'FAIL-BUILD'; detail = $why }; $fail++; continue
   }
   Push-Location $out
-  $stdout = (& (Join-Path $out "$name.exe") | Out-String) -replace "`r`n", "`n"
-  $code = $LASTEXITCODE
+  if ($exp.PSObject.Properties.Name -contains 'cmdline') {
+    # a raw Win32 command line (the Linux reference gets the same arguments as "args"): passed
+    # verbatim, so the program's own argument splitting is what is tested
+    $psi = New-Object System.Diagnostics.ProcessStartInfo (Join-Path $out "$name.exe")
+    $psi.Arguments = $exp.cmdline; $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true
+    $psi.WorkingDirectory = $out
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $p.StandardOutput.ReadToEnd() -replace "`r`n", "`n"
+    $p.WaitForExit(); $code = $p.ExitCode
+  } else {
+    $stdout = (& (Join-Path $out "$name.exe") | Out-String) -replace "`r`n", "`n"
+    $code = $LASTEXITCODE
+  }
   Pop-Location
   $ok = ($code -eq $exp.exit) -and ($stdout -eq $exp.stdout)
   $rows += [pscustomobject]@{ test = $name; result = $(if ($ok) { 'PASS' } else { 'FAIL-RUN' }); detail = "exit=$code want=$($exp.exit) stdout=$(ConvertTo-Json $stdout -Compress)" }

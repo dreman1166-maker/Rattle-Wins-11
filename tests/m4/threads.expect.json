@@ -1,0 +1,1 @@
+{"exit":210,"stdout":"spawn true\natomic 200000\ncas 20000\nmutex 1200 true 119400\nthread_local true 99\nscope 85792\njoin true\nnested 8\n"}

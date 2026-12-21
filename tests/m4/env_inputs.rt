@@ -1,0 +1,81 @@
+// M4C: process inputs. std::env reads argv and the environment through the static _input_bounds
+// (ItemId 2001), which the Win32 start code builds from GetCommandLineW, split by the MSVC C
+// runtime's rules, and GetEnvironmentStringsW (rattle_win_rt.h rt_build_inputs). The runner passes
+// the raw command line in expect.json "cmdline" on Windows and the same arguments as "args" on
+// the Linux reference: Microsoft's own table of quoting cases, an empty argument and a non-ASCII
+// one. Each argument is printed with non-ASCII bytes as \xNN, so stdout is ASCII on both sides.
+// Exit 210 if all checks hold, else the number of the first failing check.
+#![dialect(Rust)]
+
+#[inline(never)]
+fn check(first: &mut u32, n: u32, ok: bool) {
+    if !ok && *first == 0 {
+        *first = n;
+    }
+}
+
+fn shown(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b >= 0x20 && b < 0x7f && b != b'\\' {
+            out.push(b as char);
+        } else {
+            out.push_str("\\x");
+            let hex = b"0123456789abcdef";
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 15) as usize] as char);
+        }
+    }
+    out
+}
+
+fn main() {
+    let mut f = 0;
+    let args: Vec<String> = std::env::args().collect();
+    println!("argc {}", args.len());
+    check(&mut f, 1, args.len() == 19);
+    check(&mut f, 2, !args.is_empty() && !args[0].is_empty());
+    let mut i = 1;
+    while i < args.len() {
+        println!("arg {} [{}]", i, shown(&args[i]));
+        i += 1;
+    }
+    let want = ["a b c", "d", "e", "ab\"c", "\\", "d", "a\\\\\\b", "de fg", "h", "a\\\"b", "c", "d", "a\\\\b c", "d",
+                "e", "", "\u{fc}n\u{ef}", "ab\" c d"];
+    let mut same = args.len() == want.len() + 1;
+    let mut k = 0;
+    while same && k < want.len() {
+        if args[k + 1] != want[k] {
+            same = false;
+        }
+        k += 1;
+    }
+    check(&mut f, 3, same);
+
+    // the environment: non-empty, every name non-empty and without '=', and each name read back
+    // through env::var gives the value env::vars listed
+    let vars: Vec<(String, String)> = std::env::vars().collect();
+    check(&mut f, 4, !vars.is_empty());
+    let mut names_ok = true;
+    let mut lookups_ok = true;
+    for (key, value) in &vars {
+        if key.is_empty() || key.contains('=') {
+            names_ok = false;
+        }
+        match std::env::var(key) {
+            Ok(v) => {
+                if v != *value {
+                    lookups_ok = false;
+                }
+            }
+            Err(_) => lookups_ok = false,
+        }
+    }
+    check(&mut f, 5, names_ok);
+    check(&mut f, 6, lookups_ok);
+    check(&mut f, 7, std::env::var("RATTLE_M4C_SURELY_UNSET_VARIABLE").is_err());
+    check(&mut f, 8, std::env::var_os("RATTLE_M4C_SURELY_UNSET_VARIABLE").is_none());
+    println!("vars {} {} {}", !vars.is_empty(), names_ok, lookups_ok);
+
+    std::process::exit(if f == 0 { 210 } else { f as i32 });
+}

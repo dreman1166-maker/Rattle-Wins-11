@@ -4,23 +4,26 @@
 The census contract (census_main in tools/mir2c.py): every refused function is recorded once with
 its message and pull chain; callees reached after a refusal point are not walked, so counts are a
 lower bound; by_pattern groups messages with numbers and hex ids folded, with a count and a sample.
+The refusals are calls of foreign declarations with no body (the pattern Stage-1 meets at antt's
+facade; until M4A/M4B this fixture used f64 and u128 operations, which are lowered now).
 Checks (all must hold):
   1. normal mode still fails fast: exit 3, one "mir2c: unsupported:" refusal, no C file written
   2. --census exits 0 with no fatal refusal and an integer functions_lowered > 0
-  3. a_float, b_float, c_wide, d_wide, f_after are each refused exactly once, and the shared
-     u128 overflowing_add instance exactly once; no function is listed twice
-  4. e_ok (fully supported) and main are not refused
-  5. c_wide and d_wide (different u128 constants) share one pattern of count exactly 2; the Float
-     pattern has count >= 2 and equals the number of refused Float messages
+  3. ext_a, ext_b, ext_shared and ext_f are each refused exactly once (ext_shared has two callers);
+     no function is listed twice
+  4. a_ext, b_ext, c_shared, d_shared, f_after, e_ok and main are not refused
+  5. the no-body refusals, each with its own id, share one pattern whose count equals their number
   6. pattern counts sum to the number of refused entries, and each sample folds to its pattern
-  7. every chain is a list, and the five top-level functions are pulled in by main
-Reported, not asserted (lower bound): whether only_after, reached only after f_after's refusal,
-appears. Exit 0 = all checks hold."""
+  7. every chain is a list; ext_a, ext_b and ext_f are pulled in by their caller and then main
+Reported, not asserted (lower bound): whether ext_late, called by only_after, which f_after reaches
+only after its own refusal point, appears. Exit 0 = all checks hold."""
 import sys, os, json, re, subprocess, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 MIR2C = os.path.join(here, '..', 'tools', 'mir2c.py')
-TOP = ['a_float', 'b_float', 'c_wide', 'd_wide', 'f_after']
+TOP = ['ext_a', 'ext_b', 'ext_shared', 'ext_f']
+CALLER = {'ext_a': 'a_ext', 'ext_b': 'b_ext', 'ext_f': 'f_after'}
+NOT_REFUSED = ['a_ext', 'b_ext', 'c_shared', 'd_shared', 'f_after', 'e_ok', 'main']
 
 def fold(msg):
     return re.sub(r'0x[0-9a-f]+|\b\d+\b', '#', msg)       # the same folding census_main uses
@@ -65,24 +68,18 @@ def main():
     for t in TOP:
         if short.count(t) != 1:
             fails.append('census: %s listed %d times' % (t, short.count(t)))
-    ovf = [n for n in names if n.endswith('impl-u128::overflowing_add')]
-    if len(ovf) != 1:
-        fails.append('census: u128 overflowing_add listed %d times' % len(ovf))
     if len(set(names)) != len(names):
         fails.append('census: duplicate function entries')
     # 4. supported functions are not refused
-    for t in ['e_ok', 'main']:
+    for t in NOT_REFUSED:
         if t in short:
             fails.append('census: %s refused' % t)
     # 5. grouping with numbers folded
-    wide_pat = [g for g in groups if "'Wide', 'Int(U128)', #" in g.get('pattern', '')]
-    wide_fns = sorted(s for s, e in zip(short, refused) if "'Wide', 'Int(U128)'" in e.get('message', ''))
-    if len(wide_pat) != 1 or wide_pat[0].get('count') != 2 or wide_fns != ['c_wide', 'd_wide']:
-        fails.append('census: u128 operand pattern %r, functions %r' % ([g.get('count') for g in wide_pat], wide_fns))
-    float_pat = [g for g in groups if re.search(r"type 'Float\(#\)'", g.get('pattern', ''))]
-    n_float = sum(1 for e in refused if re.search(r"type 'Float\(\d+\)'", e.get('message', '')))
-    if len(float_pat) != 1 or float_pat[0].get('count', 0) < 2 or float_pat[0].get('count') != n_float:
-        fails.append('census: Float pattern %r vs %d Float messages' % ([g.get('count') for g in float_pat], n_float))
+    body_pat = [g for g in groups if 'no body' in g.get('pattern', '')]
+    n_body = sum(1 for e in refused if 'no body' in e.get('message', ''))
+    if len(body_pat) != 1 or body_pat[0].get('count') != n_body or n_body < len(TOP) \
+            or '#' not in body_pat[0].get('pattern', ''):
+        fails.append('census: no-body pattern %r vs %d no-body messages' % ([g.get('count') for g in body_pat], n_body))
     # 6. group bookkeeping
     if sum(g.get('count', 0) for g in groups) != len(refused):
         fails.append('census: pattern counts do not sum to the refused count')
@@ -93,9 +90,9 @@ def main():
     if not all(isinstance(e.get('chain'), list) for e in refused):
         fails.append('census: an entry has no pull chain')
     for s, e in zip(short, refused):
-        if s in TOP and [c.rsplit('::', 1)[-1] for c in e.get('chain', [])] != ['main']:
+        if s in CALLER and [c.rsplit('::', 1)[-1] for c in e.get('chain', [])] != [CALLER[s], 'main']:
             fails.append('census: %s chain %r' % (s, e.get('chain')))
-    print('observed (lower bound, not asserted): only_after', 'present' if 'only_after' in short else 'absent')
+    print('observed (lower bound, not asserted): ext_late', 'present' if 'ext_late' in short else 'absent')
     for f in fails:
         print('FAIL', f)
     print('PASS' if not fails else 'FAIL')

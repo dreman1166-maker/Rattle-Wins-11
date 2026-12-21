@@ -1,0 +1,120 @@
+// M4C: f32/f64 inside aggregates (layout.py lays floats out at their natural size and alignment,
+// 4/4 and 8/8, as on x86-64): struct and tuple fields, enum payloads, Option and Result, arrays,
+// statics, Vec<f64> on the heap, slices sorted with partial_cmp, values passed and returned by
+// value and through references, and float Display through core's formatting. Bit patterns are
+// compared with to_bits, so -0.0 and NaN payloads are checked exactly. Prints the formatted
+// values, then exits 210 if all checks hold, else the number of the first failing check.
+#![dialect(Rust)]
+
+#[derive(Clone, Copy)]
+struct Point {
+    x: f64,
+    tag: u8,
+    y: f32,
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Circle(f64),
+    Rect { w: f32, h: f32 },
+    Empty,
+}
+
+static TABLE: [f64; 4] = [0.5, -2.25, 1.0e300, -0.0];
+static PAIR: (f32, u16, f64) = (1.5, 7, -3.125);
+
+#[inline(never)]
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => 3.0 * r * r,
+        Shape::Rect { w, h } => (w * h) as f64,
+        Shape::Empty => 0.0,
+    }
+}
+
+#[inline(never)]
+fn mid(a: Point, b: &Point) -> Point {
+    Point { x: (a.x + b.x) / 2.0, tag: a.tag ^ b.tag, y: (a.y + b.y) * 0.5 }
+}
+
+#[inline(never)]
+fn safe_div(a: f64, b: f64) -> Option<f64> {
+    if b == 0.0 { None } else { Some(a / b) }
+}
+
+#[inline(never)]
+fn parse_or(v: Result<f32, u8>) -> f32 {
+    match v {
+        Ok(x) => x,
+        Err(e) => e as f32,
+    }
+}
+
+#[inline(never)]
+fn check(first: &mut u32, n: u32, ok: bool) {
+    if !ok && *first == 0 {
+        *first = n;
+    }
+}
+
+fn main() {
+    let mut f = 0;
+
+    let p = Point { x: 1.25, tag: 3, y: -0.5 };
+    let q = Point { x: -7.75, tag: 5, y: 2.5 };
+    let m = mid(p, &q);
+    check(&mut f, 1, m.x.to_bits() == (-3.25f64).to_bits() && m.tag == 6 && m.y.to_bits() == 1.0f32.to_bits());
+    check(&mut f, 2, std::mem::size_of::<Point>() == 16 && std::mem::align_of::<Point>() == 8);
+
+    let shapes = [Shape::Circle(2.0), Shape::Rect { w: 1.5, h: 4.0 }, Shape::Empty, Shape::Circle(-0.5)];
+    let mut total = 0.0f64;
+    for s in shapes.iter() {
+        total += area(*s);
+    }
+    check(&mut f, 3, total.to_bits() == 18.75f64.to_bits());
+
+    check(&mut f, 4, safe_div(1.0, 4.0).map(|v| v.to_bits()) == Some(0.25f64.to_bits()));
+    check(&mut f, 5, safe_div(1.0, 0.0).is_none());
+    check(&mut f, 6, parse_or(Ok(-1.75)).to_bits() == (-1.75f32).to_bits() && parse_or(Err(9)) == 9.0);
+
+    let mut sum = 0.0;
+    for v in TABLE.iter() {
+        sum += *v;
+    }
+    check(&mut f, 7, sum.to_bits() == 1.0e300f64.to_bits());
+    check(&mut f, 8, TABLE[3].to_bits() == 0x8000_0000_0000_0000);
+    check(&mut f, 9, PAIR.0.to_bits() == 1.5f32.to_bits() && PAIR.1 == 7 && PAIR.2.to_bits() == (-3.125f64).to_bits());
+
+    let mut arr = [0.0f32; 8];
+    let mut i = 0;
+    while i < 8 {
+        arr[i] = (i as f32) * 0.5 - 1.0;
+        i += 1;
+    }
+    check(&mut f, 10, arr[0].to_bits() == (-1.0f32).to_bits() && arr[7].to_bits() == 2.5f32.to_bits());
+
+    let mut v: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < 20 {
+        v.push(((i * 7919) % 23) as f64 - 11.5);
+        i += 1;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut sorted = true;
+    let mut i = 1;
+    while i < v.len() {
+        if v[i - 1] > v[i] {
+            sorted = false;
+        }
+        i += 1;
+    }
+    check(&mut f, 11, sorted && v[0] == -11.5 && v[19] == 10.5);
+
+    let nan_box = (f64::from_bits(0x7ff8_0000_0000_1234), 1u8);
+    check(&mut f, 12, nan_box.0.to_bits() == 0x7ff8_0000_0000_1234 && nan_box.0.is_nan());
+
+    println!("{} {} {} {}", 1.5f64, -0.25f32, 1.0e10f64, 3.0f64 / 8.0);
+    println!("{:?} {} {}", m.x, total, v[3]);
+
+    std::process::exit(if f == 0 { 210 } else { f as i32 });
+}

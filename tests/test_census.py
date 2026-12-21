@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""test_census.py MIR LIBDIR - check mir2c's --census mode on tests/census/float_and_u128.rt.
+"""test_census.py MIR LIBDIR - check mir2c's --census mode on tests/census/no_body.rt.
 
 Normal mode must still stop at the first refusal (exit 3, "mir2c: unsupported:"). --census MIR
-LIBDIR REPORT must exit 0 and write a JSON report listing every refused function, so both the
-float case and the 128-bit case appear, each with its function name and pull chain.
+LIBDIR REPORT must exit 0 and write a JSON report listing every refused function, so both calls of
+a function with no body (ext_first, ext_second) appear, each with its message and pull chain.
+(Until M4A/M4B the two cases were an f64 add and a u128 add; both are lowered now.)
 Exit 0 = all checks hold."""
 import sys, os, json, re, subprocess, tempfile
 
@@ -34,14 +35,14 @@ def main():
         msgs = ' | '.join(e.get('message', '') for e in refused)
         print('refused:', len(refused), 'functions:', sorted(funcs))
         print('messages:', msgs)
-        if not any(f.endswith('float_case') or f.endswith('::vf') for f in funcs):
-            fails.append('census: no float function refused')
-        if not any(f.endswith('wide_case') or f.endswith('::vw') for f in funcs):
-            fails.append('census: no 128-bit function refused')
-        if not re.search(r'Float', msgs):
-            fails.append('census: no float message')
-        if not re.search(r'Int\(4\)|128|wide', msgs):
-            fails.append('census: no 128-bit message')
+        for f, caller in (('ext_first', 'first_case'), ('ext_second', 'second_case')):
+            e = [e for e in refused if e.get('function', '').endswith('::' + f)]
+            if len(e) != 1:
+                fails.append('census: %s refused %d times' % (f, len(e)))
+            elif [c.rsplit('::', 1)[-1] for c in e[0].get('chain') or []] != [caller, 'main']:
+                fails.append('census: %s chain %r' % (f, e[0].get('chain')))
+        if len(re.findall(r'no body', msgs)) != len(refused) or len(refused) != 2:
+            fails.append('census: expected exactly the two no-body refusals, got %d' % len(refused))
         if not all(isinstance(e.get('chain'), list) for e in refused):
             fails.append('census: an entry has no pull chain')
         if not isinstance(rep.get('functions_lowered'), int):

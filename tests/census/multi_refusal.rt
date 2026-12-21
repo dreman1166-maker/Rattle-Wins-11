@@ -1,34 +1,41 @@
-// H0 census fixture (multi-function): several functions outside the M2 subset, two of them sharing
-// a refusal pattern with different numbers, one fully supported function, and one refused
-// function whose only callee is reached after its refusal point. tests/test_census_multi.py
-// checks the --census report for exact membership of the known refusals, pattern grouping with
-// numbers folded, no duplicates, and normal mode still failing fast. The census is a lower bound:
-// only_after (called only after f_after's refusal) may be absent, and that is reported, not
-// asserted. Operands pass through functions so none is folded to a constant. Never built or run.
+// H0 census fixture (multi-function): several functions that call foreign declarations with no
+// body (the refusal Stage-1 meets at antt's facade, M4C; floats and u128, the first fixture's
+// cases, are lowered since M4A/M4B). Each refusal names its callee with a different id, so they
+// share one pattern only once numbers are folded. ext_shared is called from two functions and
+// must be listed once. e_ok is fully supported, and f_after refuses before reaching only_after,
+// whose own callee ext_late is then never walked. tests/test_census_multi.py checks the --census
+// report for exact membership, pattern grouping with numbers folded, no duplicates, and normal mode
+// still failing fast. The census is a lower bound: ext_late may be absent, and that is reported,
+// not asserted. Never built or run.
 #![dialect(Rust)]
 
-fn vf(x: f64) -> f64 { x }
-fn vw(x: u128) -> u128 { x }
-fn vn(x: i128) -> i128 { x }
+unsafe extern "C" {
+    fn ext_a(x: u64) -> u64;
+    fn ext_b(x: u64) -> u64;
+    fn ext_shared(x: u64) -> u64;
+    fn ext_f(x: u64) -> u64;
+    fn ext_late(x: u64) -> u64;
+}
+
 fn vi(x: u64) -> u64 { x }
 
-fn a_float() -> bool { vf(1.5) + vf(2.25) == 3.75 }
-fn b_float() -> bool { vf(0.5) * vf(4.0) == 2.0 }
-fn c_wide() -> bool { vw(18446744073709551615) + vw(5) == 18446744073709551620 }
-fn d_wide() -> bool { vw(18446744073709551615) + vw(9) == 18446744073709551624 }
+fn a_ext() -> bool { unsafe { ext_a(1) == 2 } }
+fn b_ext() -> bool { unsafe { ext_b(2) == 3 } }
+fn c_shared() -> bool { unsafe { ext_shared(3) == 4 } }
+fn d_shared() -> bool { unsafe { ext_shared(4) == 5 } }
 fn e_ok() -> bool { vi(3) * vi(4) == 12 }
-fn only_after() -> bool { vn(-5) + vn(2) == -3 }
+fn only_after() -> bool { unsafe { ext_late(6) == 7 } }
 fn f_after() -> bool {
-    let x = vf(1.0) + vf(1.0);
-    if x == 2.0 { only_after() } else { false }
+    let x = unsafe { ext_f(1) };
+    if x == 2 { only_after() } else { false }
 }
 
 fn main() {
     let mut r = 0;
-    if a_float() { r |= 1; }
-    if b_float() { r |= 2; }
-    if c_wide() { r |= 4; }
-    if d_wide() { r |= 8; }
+    if a_ext() { r |= 1; }
+    if b_ext() { r |= 2; }
+    if c_shared() { r |= 4; }
+    if d_shared() { r |= 8; }
     if e_ok() { r |= 16; }
     if f_after() { r |= 32; }
     std::process::exit(r);

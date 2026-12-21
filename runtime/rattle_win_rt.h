@@ -37,6 +37,39 @@ __declspec(dllimport) void* __stdcall GetProcAddress(void* module, const char* n
 __declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned int codepage, DWORD flags, const uint16_t* w, int wn,
                                                         char* s, int n, const char* def, int* used);
 __declspec(dllimport) DWORD __stdcall GetCurrentDirectoryW(DWORD n, uint16_t* buf);
+/* M4C: threads, futexes, process inputs */
+__declspec(dllimport) HANDLE __stdcall CreateThread(void* sa, uint64_t stack, DWORD (__stdcall* fn)(void*), void* arg,
+                                                    DWORD flags, DWORD* tid);
+__declspec(dllimport) HANDLE __stdcall GetProcessHeap(void);
+__declspec(dllimport) void* __stdcall HeapAlloc(HANDLE heap, DWORD flags, uint64_t n);
+__declspec(dllimport) BOOL __stdcall HeapFree(HANDLE heap, DWORD flags, void* p);
+__declspec(dllimport) BOOL __stdcall SwitchToThread(void);
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(void** lock);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(void** lock);
+__declspec(dllimport) BOOL __stdcall SleepConditionVariableSRW(void** cv, void** lock, DWORD ms, unsigned long flags);
+__declspec(dllimport) void __stdcall WakeAllConditionVariable(void** cv);
+__declspec(dllimport) uint16_t* __stdcall GetCommandLineW(void);
+__declspec(dllimport) uint16_t* __stdcall GetEnvironmentStringsW(void);
+__declspec(dllimport) BOOL __stdcall FreeEnvironmentStringsW(uint16_t* block);
+
+/* Implicit thread-local storage without the CRT: the loader's TLS directory, as the CRT's
+   tlssup.obj defines it. With it, every __declspec(thread) variable (the runtime's per-thread
+   state below and each Rattle thread local, see mir2c's ThreadLocalPointer) gets a zero-filled
+   copy per thread, the main thread's included, before any code of that thread runs. */
+unsigned long _tls_index = 0;
+#pragma section(".tls", read, write)
+#pragma section(".tls$ZZZ", read, write)
+#pragma section(".CRT$XLA", long, read)
+#pragma section(".CRT$XLZ", long, read)
+#pragma section(".rdata$T", long, read)
+#pragma comment(linker, "/merge:.CRT=.rdata")
+__declspec(allocate(".tls")) char _tls_start = 0;
+__declspec(allocate(".tls$ZZZ")) char _tls_end = 0;
+__declspec(allocate(".CRT$XLA")) void* __xl_a = 0;   /* no TLS callbacks: the list is empty */
+__declspec(allocate(".CRT$XLZ")) void* __xl_z = 0;
+typedef struct { uint64_t start, end, index, callbacks; DWORD zero_fill, characteristics; } rt_tls_directory;
+__declspec(allocate(".rdata$T")) const rt_tls_directory _tls_used = {
+    (uint64_t)&_tls_start, (uint64_t)&_tls_end, (uint64_t)&_tls_index, (uint64_t)(&__xl_a + 1), 0, 0 };
 
 #define RT_STD_OUTPUT ((DWORD)-11)
 #define RT_STD_ERROR  ((DWORD)-12)
@@ -73,10 +106,16 @@ static void rt_write(DWORD which, const void* buf, uint64_t n) {
 static uint64_t rt_strlen(const char* s) { uint64_t n = 0; while (s[n]) n++; return n; }
 static void rt_puts(const char* s) { rt_write(RT_STD_ERROR, s, rt_strlen(s)); }
 
-static uint8_t rt_mem[64u << 20];
-static uint64_t rt_bump = 4096;
+/* Per-thread scratch for Statement::WithStorage (a stack of blocks): each thread reserves
+   RT_TMEM_BYTES of address space at its start (rt_thread_init) and commits it in RT_TMEM_CHUNK
+   steps as the bump pointer passes the committed end. Offsets start at 4096, as M1-M4B did. */
+#define RT_TMEM_BYTES (64ULL << 20)
+#define RT_TMEM_CHUNK (1ULL << 20)
+static __declspec(thread) uint8_t* rt_tmem;
+static __declspec(thread) uint64_t rt_bump;
+static __declspec(thread) uint64_t rt_tcommit;
 static uint64_t rt_main_result = 0;
-static uint16_t rt_variant_hint = 0;
+static __declspec(thread) uint16_t rt_variant_hint;
 
 static uint64_t rt_down(uint64_t a, uint64_t align) { return a & ~(align - 1); }
 static uint64_t rt_up(uint64_t a, uint64_t align) { return (a + align - 1) & ~(align - 1); }
@@ -259,15 +298,25 @@ static void rt_store(const rv_t* place, const rv_t* v, char cls) {
 }
 
 static void rt_with_storage_begin(rv_t* d, uint64_t size, uint64_t align, uint64_t* save) {
+    uint64_t at;
     *save = rt_bump;
     if (align < 1) align = 1;
-    rt_bump = rt_up(rt_bump, align);
+    at = rt_up(rt_bump, align);
+    if (at + (size ? size : 1) > RT_TMEM_BYTES) { rt_puts("rattle-win: out of memory\n"); ExitProcess(104); }
+    if (at + (size ? size : 1) > rt_tcommit) {
+        uint64_t want = rt_up(at + (size ? size : 1), RT_TMEM_CHUNK);
+        if (want > RT_TMEM_BYTES) want = RT_TMEM_BYTES;
+        if (!VirtualAlloc(rt_tmem + rt_tcommit, want - rt_tcommit, 0x1000 /* MEM_COMMIT */, 0x04 /* PAGE_READWRITE */)) {
+            rt_puts("rattle-win: out of memory\n"); ExitProcess(104);
+        }
+        rt_tcommit = want;
+    }
+    rt_bump = at;
     memset(d, 0, sizeof *d);
-    d->addr = (uint64_t)(uintptr_t)(rt_mem + rt_bump);
+    d->addr = (uint64_t)(uintptr_t)(rt_tmem + rt_bump);
     d->indirect = 1;
-    memset(rt_mem + rt_bump, 0, size);
+    memset(rt_tmem + rt_bump, 0, size);
     rt_bump += size ? size : 1;
-    if (rt_bump > sizeof rt_mem) { rt_puts("rattle-win: out of memory\n"); ExitProcess(104); }
 }
 static void rt_with_storage_end(uint64_t save) { rt_bump = save; }
 
@@ -325,11 +374,20 @@ static void rt_binary(rv_t* d, int op, int mode, uint32_t bits, int is_signed, c
         return;
     }
     switch (op) {
-    case OP_ADD: r = (x + y) & m; if (!mode_wrap) { if (is_signed ? ((rt_sext(x,bits) + rt_sext(y,bits)) != rt_sext(r,bits)) : (r < x)) rt_panic("add overflow"); } break;
-    case OP_SUB: r = (x - y) & m; if (!mode_wrap) { if (is_signed ? ((rt_sext(x,bits) - rt_sext(y,bits)) != rt_sext(r,bits)) : (x < y)) rt_panic("sub overflow"); } break;
-    case OP_MUL: r = (x * y) & m; if (!mode_wrap) { if (is_signed) { int64_t p = rt_sext(x,bits) * rt_sext(y,bits); if (p != rt_sext(r,bits)) rt_panic("mul overflow"); } else if (x && (r / x) != y) rt_panic("mul overflow"); } break;
-    case OP_DIV: if (!y) rt_panic("divide by zero"); r = is_signed ? (uint64_t)(rt_sext(x,bits) / rt_sext(y,bits)) : x / y; r &= m; break;
-    case OP_REM: if (!y) rt_panic("divide by zero"); r = is_signed ? (uint64_t)(rt_sext(x,bits) % rt_sext(y,bits)) : x % y; r &= m; break;
+    /* Strict: an inexact result panics (rt_inexact checks the bits: redoing a signed op in
+       int64_t would wrap with it at 64 bits and never see an i64 overflow) */
+    case OP_ADD: r = (x + y) & m; if (!mode_wrap && rt_inexact(op, bits, is_signed, x, y, r)) rt_panic("add overflow"); break;
+    case OP_SUB: r = (x - y) & m; if (!mode_wrap && rt_inexact(op, bits, is_signed, x, y, r)) rt_panic("sub overflow"); break;
+    case OP_MUL: r = (x * y) & m; if (!mode_wrap && rt_inexact(op, bits, is_signed, x, y, r)) rt_panic("mul overflow"); break;
+    /* signed MIN / -1 (upstream int_binary, as rt_binary128): Strict panics; Wrapping gives MIN,
+       Saturating MAX; Rem gives 0. Never handed to C, where it is undefined (and traps at 64 bits
+       on x64). */
+    case OP_DIV: if (!y) rt_panic("divide by zero");
+        if (is_signed && y == m && x == (1ULL << (bits - 1))) { if (!mode_wrap) rt_panic("divide overflow"); r = mode == 2 ? m >> 1 : x; break; }
+        r = is_signed ? (uint64_t)(rt_sext(x,bits) / rt_sext(y,bits)) : x / y; r &= m; break;
+    case OP_REM: if (!y) rt_panic("divide by zero");
+        if (is_signed && y == m && x == (1ULL << (bits - 1))) { if (!mode_wrap) rt_panic("divide overflow"); r = 0; break; }
+        r = is_signed ? (uint64_t)(rt_sext(x,bits) % rt_sext(y,bits)) : x % y; r &= m; break;
     case OP_AND: r = x & y; break;
     case OP_OR: r = x | y; break;
     case OP_XOR: r = x ^ y; break;
@@ -352,6 +410,34 @@ static void rt_binary(rv_t* d, int op, int mode, uint32_t bits, int is_signed, c
     }
     rt_scalar(d, r);
 }
+/* Shl/Shr on 8..64-bit integers (upstream operators.rt int_binary + shift_amount): the amount n is
+   the mathematical value of the right operand, of any integer type (bbits wide, bsigned; 128 for
+   a u128/i128 amount, whose 16 bytes are read). reduced = (low 8 bits of n's two's complement) &
+   (bits-1). Strict (mode 0) needs 0 <= n < bits, else panics (ShiftOutOfRange); Wrapping (mode 1)
+   shifts by reduced. Shl keeps the shifted bits that fit (Strict does not check lost bits); Shr is
+   arithmetic for signed values, logical for unsigned. mir2c refuses the other modes. */
+static void rt_shift(rv_t* d, int op, int mode, uint32_t bits, int is_signed, const rv_t* a, const rv_t* b,
+                     uint32_t bbits, int bsigned) {
+    uint64_t x = rt_get_bits(a) & rt_mask(bits), m = rt_mask(bits), lo = rt_get_bits(b), r;
+    uint32_t k = (uint32_t)(lo & 0xff) & (bits - 1);
+    if (mode == 0) {
+        int in_range;
+        if (bbits >= 128) {
+            uint64_t hi; memcpy(&hi, b->b + 8, 8);
+            in_range = hi == 0 && lo < bits;            /* a negative i128 has hi all ones */
+        } else if (bsigned) {
+            int64_t n = rt_sext(lo & rt_mask(bbits), bbits);
+            in_range = n >= 0 && (uint64_t)n < bits;
+        } else {
+            in_range = (lo & rt_mask(bbits)) < bits;
+        }
+        if (!in_range) rt_panic("shift out of range");
+    }
+    if (op == OP_SHL) r = (x << k) & m;
+    else r = is_signed ? (uint64_t)(rt_sext(x, bits) >> k) & m : x >> k;
+    rt_scalar(d, r);
+}
+
 static void rt_not(rv_t* d, uint32_t bits, int is_bool, const rv_t* a) {
     uint64_t x = rt_get_bits(a);
     rt_scalar(d, is_bool ? (x ? 0 : 1) : (~x & rt_mask(bits)));
@@ -1063,16 +1149,85 @@ static uint64_t rt_table_id(const rv_t* p) {
     return *(const uint64_t*)(uintptr_t)a;
 }
 
-/* Futex intrinsics under M2's single-threaded contract (docs/m2-design.md §6). Wait reads the
-   u32 word, as upstream's wait loads it (a bad pointer faults here too), and returns at once: a
-   futex wait may end early, and with no other thread nothing could wake it. Wake has no sleepers
-   to wake. Both results are (). */
-static void rt_futex_wait(rv_t* d, const rv_t* p) {
-    volatile const uint32_t* w = (volatile const uint32_t*)(uintptr_t)rt_ptr(p);
-    (void)*w;
+/* ---- M4C: futexes and threads (docs/upstream/syscalls-runtime.md §3 and §7) ----
+   Wait(word, expected[, ns]) and Wake(word[, count]) as upstream's _wait/_wake, on kernel32 only:
+   a table of 256 buckets, each an SRW lock and a condition variable (static zero initializes both).
+   A waiter checks the word under its bucket's lock and sleeps on the bucket's condition variable,
+   which releases the lock atomically; a waker (which changed the word first, as std and os do)
+   takes and drops the same lock, so a waiter either saw the new word or is already asleep, then
+   wakes every sleeper of the bucket (a bucket is shared by many words, so count is only an upper
+   bound upstream too: "the wait may end early"). A timed wait of 0 ns yields (sched_yield
+   upstream); other timeouts count from now, rounded up to whole milliseconds. Results are (). */
+typedef struct { void* lock; void* cv; } rt_futex_bucket;
+static rt_futex_bucket rt_futex_table[256];
+static rt_futex_bucket* rt_futex_of(uint64_t a) { return &rt_futex_table[(a >> 2) & 255]; }
+static void rt_futex_wait(rv_t* d, const rv_t* p, const rv_t* expected, int timed, const rv_t* ns) {
+    uint64_t a = rt_ptr(p);
+    volatile const uint32_t* w = (volatile const uint32_t*)(uintptr_t)a;
+    uint32_t want = (uint32_t)rt_get_bits(expected);
+    rt_futex_bucket* b = rt_futex_of(a);
+    DWORD ms = 0xFFFFFFFFUL;                                      /* INFINITE */
     memset(d, 0, sizeof *d);
+    if (timed) {
+        uint64_t n = rt_get_bits(ns), m;
+        if (n == 0) { (void)*w; SwitchToThread(); return; }
+        m = n / 1000000ULL + (n % 1000000ULL != 0);
+        ms = m >= 0xFFFFFFFEULL ? 0xFFFFFFFEUL : (DWORD)m;
+    }
+    AcquireSRWLockExclusive(&b->lock);
+    if (*w == want) SleepConditionVariableSRW(&b->cv, &b->lock, ms, 0);
+    ReleaseSRWLockExclusive(&b->lock);
 }
-static void rt_futex_wake(rv_t* d, const rv_t* p) { (void)p; memset(d, 0, sizeof *d); }
+static void rt_futex_wake(rv_t* d, const rv_t* p) {
+    rt_futex_bucket* b = rt_futex_of(rt_ptr(p));
+    memset(d, 0, sizeof *d);
+    AcquireSRWLockExclusive(&b->lock);
+    ReleaseSRWLockExclusive(&b->lock);
+    WakeAllConditionVariable(&b->cv);
+}
+
+/* Each thread's runtime state: its WithStorage scratch, reserved here and committed on use. */
+static void rt_thread_init(void) {
+    rt_tmem = (uint8_t*)VirtualAlloc(0, RT_TMEM_BYTES, 0x2000 /* MEM_RESERVE */, 0x04);
+    if (!rt_tmem) { rt_puts("rattle-win: out of memory\n"); ExitProcess(104); }
+    rt_bump = 4096; rt_tcommit = 0;
+}
+static void rt_thread_fini(void);   /* below: frees the per-thread buffers too */
+
+/* Spawn(entry, argument, stack_size) -> bool: a new thread runs entry(argument) -> () and ends
+   when it returns (upstream _spawn; nothing joins it: std waits on a futex). The entry is an
+   instance of mir2c's C type void (rv_t* ret, const rv_t* a0), its argument a pointer. A stack
+   size of 0 means upstream's DEFAULT_STACK_BYTES (8 MiB). The stack is reserved RT_STACK_SCALE
+   times larger, because a C frame holds a full rv_t (~200 bytes) per MIR local where the native
+   backend keeps 8; only address space is reserved (STACK_SIZE_PARAM_IS_A_RESERVATION). Returns
+   false when the OS refuses (no memory, no thread). The handle is closed at once. */
+#define RT_STACK_SCALE 8ULL
+typedef struct { void (*entry)(rv_t*, const rv_t*); uint64_t arg; } rt_spawn_job;
+static DWORD __stdcall rt_thread_main(void* p) {
+    rt_spawn_job job = *(rt_spawn_job*)p;
+    rv_t r, a;
+    HeapFree(GetProcessHeap(), 0, p);
+    rt_thread_init();
+    memset(&r, 0, sizeof r);
+    rt_scalar(&a, job.arg); a.addr = job.arg;
+    job.entry(&r, &a);
+    rt_thread_fini();
+    return 0;
+}
+static void rt_spawn(rv_t* d, const rv_t* entry, const rv_t* arg, const rv_t* size) {
+    uint64_t s = rt_get_bits(size), reserve;
+    rt_spawn_job* job = (rt_spawn_job*)HeapAlloc(GetProcessHeap(), 0, sizeof *job);
+    HANDLE h;
+    if (!s) s = 8ULL << 20;
+    reserve = s > (1ULL << 40) / RT_STACK_SCALE ? (1ULL << 40) : s * RT_STACK_SCALE;
+    if (!job) { rt_scalar(d, 0); return; }
+    job->entry = (void (*)(rv_t*, const rv_t*))(uintptr_t)rt_ptr(entry);
+    job->arg = rt_ptr(arg);
+    h = CreateThread(0, reserve, rt_thread_main, job, 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */, 0);
+    if (!h) { HeapFree(GetProcessHeap(), 0, job); rt_scalar(d, 0); return; }
+    CloseHandle(h);
+    rt_scalar(d, 1);
+}
 
 /* Values larger than RT_VAL_BYTES. The load/extract helpers leave such a value as a reference
    to its source bytes; a local of that size owns a buffer in its C frame, and these helpers copy
@@ -1300,6 +1455,32 @@ static void rt_remap_pages(rv_t* d, const rv_t* p, const rv_t* size, const rv_t*
 #define RT_MAX_FDS 256
 #define RT_INVALID_HANDLE ((HANDLE)(intptr_t)-1)
 static HANDLE rt_fds[RT_MAX_FDS];
+/* the system-call shims' work buffers, one set per thread (M4C): allocated on a thread's first
+   path or directory call and freed when a spawned thread ends */
+typedef struct {
+    uint16_t wpath[32768];   /* rt_path: the UTF-16 form of a path */
+    uint16_t wjoin[32768];   /* rt_at_path: dirfd's directory joined with the path */
+    uint16_t wcwd[32768];    /* getcwd */
+    uint64_t dirbuf[8192];   /* getdents64: 64 KiB, 8-aligned */
+    uint8_t dirname[1024];
+} rt_thread_buffers;
+static __declspec(thread) rt_thread_buffers* rt_tbufs;
+static rt_thread_buffers* rt_bufs(void) {
+    if (!rt_tbufs) {
+        rt_tbufs = (rt_thread_buffers*)VirtualAlloc(0, sizeof *rt_tbufs, 0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x04);
+        if (!rt_tbufs) { rt_puts("rattle-win: out of memory\n"); ExitProcess(104); }
+    }
+    return rt_tbufs;
+}
+static void rt_thread_fini(void) {
+    if (rt_tbufs) { VirtualFree(rt_tbufs, 0, 0x8000 /* MEM_RELEASE */); rt_tbufs = 0; }
+    if (rt_tmem) { VirtualFree(rt_tmem, 0, 0x8000); rt_tmem = 0; }
+}
+#define rt_wpath (rt_bufs()->wpath)
+#define rt_wjoin (rt_bufs()->wjoin)
+#define rt_wcwd (rt_bufs()->wcwd)
+#define rt_dirbuf (rt_bufs()->dirbuf)
+#define rt_dirname (rt_bufs()->dirname)
 /* 1 for an fd openat opened for writing with O_APPEND: its handle has FILE_APPEND_DATA (atomic
    appends) but not FILE_WRITE_DATA, so ftruncate reopens it for writing (rt_sys_ftruncate) */
 static uint8_t rt_fd_append_w[RT_MAX_FDS];
@@ -1320,13 +1501,23 @@ static uint64_t rt_errno_of(DWORD e) {
     }
 }
 static void rt_fail(rv_t* d, uint64_t errno_) { rt_scalar(d, (uint64_t)0 - errno_); }
+/* A slot being opened into or closed holds RT_FD_BUSY: claimed, but not an open fd. openat
+   reserves its slot before touching the file and close takes the slot before clearing its side
+   tables, so neither can act on, or for, another thread's fd (M4C). */
+#define RT_FD_BUSY ((HANDLE)(intptr_t)-2)
+static uint64_t rt_fd_reserve(void) {               /* the lowest free fd, now BUSY, or RT_MAX_FDS */
+    uint64_t fd;
+    for (fd = 3; fd < RT_MAX_FDS; fd++)
+        if (!rt_fds[fd] && !_InterlockedCompareExchange64((__int64 volatile*)&rt_fds[fd], (__int64)(intptr_t)RT_FD_BUSY, 0)) break;
+    return fd;
+}
+static void rt_fd_set(uint64_t fd, HANDLE h) { _InterlockedExchange64((__int64 volatile*)&rt_fds[fd], (__int64)(uintptr_t)h); }
 /* the handle of an open fd, or 0 */
 static HANDLE rt_fd_handle(uint64_t fd) {
-    if (fd > 2) return fd < RT_MAX_FDS ? rt_fds[fd] : 0;
+    if (fd > 2) { HANDLE h = fd < RT_MAX_FDS ? rt_fds[fd] : 0; return h == RT_FD_BUSY ? 0 : h; }
     return GetStdHandle(fd == 0 ? (DWORD)-10 : fd == 1 ? RT_STD_OUTPUT : RT_STD_ERROR);
 }
 /* a UTF-8 path of `n` bytes (up to a NUL) as a NUL-terminated UTF-16 path; 0 with *err set */
-static uint16_t rt_wpath[32768];
 static const uint16_t* rt_path(const rv_t* p, const rv_t* size, uint64_t* err) {
     const char* s = (const char*)(uintptr_t)rt_ptr(p);
     uint64_t n = rt_get_bits(size), i;
@@ -1366,7 +1557,9 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     if (!w) { rt_fail(d, err); return; }
     w = rt_at_path(dirfd, w, &err);
     if (!w) { rt_fail(d, err); return; }
-    for (fd = 3; fd < RT_MAX_FDS && rt_fds[fd]; fd++) {}
+    /* the fd first, as Linux allocates it before opening: a full table (EMFILE) creates and
+       truncates nothing. Every failure below gives the slot back. */
+    fd = rt_fd_reserve();
     if (fd == RT_MAX_FDS) { rt_fail(d, 24); return; }           /* EMFILE */
     access = acc == 0 ? 0x80000000UL : acc == 1 ? 0x40000000UL : 0xC0000000UL;   /* GENERIC_READ/WRITE */
     if ((f & 02000) && acc != 0)                                  /* O_APPEND: FILE_APPEND_DATA | SYNCHRONIZE */
@@ -1384,7 +1577,7 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     }
     if (f & 0200000) attrs |= 0x02000000UL;                       /* O_DIRECTORY: BACKUP_SEMANTICS */
     h = CreateFileW(w, access, 7 /* SHARE_READ|WRITE|DELETE */, 0, disposition, attrs, 0);
-    if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    if (h == RT_INVALID_HANDLE) { DWORD e = GetLastError(); rt_fd_set(fd, 0); rt_fail(d, rt_errno_of(e)); return; }
     if ((f & 0200000) && !(f & 0100)) {
         /* O_DIRECTORY without O_CREAT: BACKUP_SEMANTICS opens files too, but Linux gives ENOTDIR
            for a path that is not a directory. (O_CREAT | O_DIRECTORY was refused above.) */
@@ -1392,14 +1585,15 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
         if (!GetFileInformationByHandle(h, info)) {
             DWORD e = GetLastError();
             CloseHandle(h);
+            rt_fd_set(fd, 0);
             rt_fail(d, rt_errno_of(e));
             return;
         }
-        if (!(info[0] & 0x10)) { CloseHandle(h); rt_fail(d, 20); return; }   /* ENOTDIR */
+        if (!(info[0] & 0x10)) { CloseHandle(h); rt_fd_set(fd, 0); rt_fail(d, 20); return; }   /* ENOTDIR */
     }
-    rt_fds[fd] = h;
     rt_fd_append_w[fd] = (f & 02000) && acc != 0;
     rt_fd_dirpos[fd] = 0;
+    rt_fd_set(fd, h);                                             /* published: now an open fd */
     rt_scalar(d, fd);
 }
 /* getrandom(buffer, size, flags) -> bytes filled, from the system RNG: ProcessPrng in
@@ -1495,12 +1689,18 @@ static void rt_sys_ftruncate(rv_t* d, const rv_t* fd, const rv_t* len) {
 /* close(fd) -> 0. The standard fds stay open (their handles belong to the process). */
 static void rt_sys_close(rv_t* d, const rv_t* fd) {
     uint64_t f = rt_get_bits(fd) & 0xffffffffULL;
+    HANDLE h;
     if (f <= 2) { rt_scalar(d, 0); return; }
-    if (f >= RT_MAX_FDS || !rt_fds[f]) { rt_fail(d, 9); return; }
-    CloseHandle(rt_fds[f]);
-    rt_fds[f] = 0;
+    if (f >= RT_MAX_FDS || !(h = rt_fds[f]) || h == RT_FD_BUSY) { rt_fail(d, 9); return; }
+    /* take the slot (open -> BUSY) before anything else: of two threads closing the same fd one
+       gets EBADF, and a losing close never touches the side tables of a later fd there (M4C) */
+    if ((HANDLE)(uintptr_t)_InterlockedCompareExchange64((__int64 volatile*)&rt_fds[f], (__int64)(intptr_t)RT_FD_BUSY, (__int64)(uintptr_t)h) != h) {
+        rt_fail(d, 9); return;
+    }
     rt_fd_append_w[f] = 0;
     rt_fd_dirpos[f] = 0;
+    CloseHandle(h);
+    rt_fd_set(f, 0);                                              /* free for the next open */
     rt_scalar(d, 0);
 }
 /* fstat(fd, status) -> 0, filling Linux x86-64's 144-byte struct stat: dev @0, ino @8, nlink @16,
@@ -1581,8 +1781,6 @@ static void rt_sys_newfstatat(rv_t* d, const rv_t* dirfd, const rv_t* path, cons
    Names become UTF-8; type is DT_DIR 4, DT_REG 8, or DT_UNKNOWN 0 for a reparse point, which std
    then stats without following. EBADF; ENOTDIR for a fd that is not a directory; EINVAL when not
    even one record fits; EILSEQ for a name that is not valid UTF-16. */
-static uint64_t rt_dirbuf[8192];                                  /* 64 KiB, 8-aligned */
-static uint8_t rt_dirname[1024];
 static void rt_sys_getdents64(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* size) {
     uint64_t f = rt_get_bits(fd) & 0xffffffffULL, cap = rt_get_bits(size) & 0xffffffffULL, used = 0, seen = 0;
     uint8_t* out = (uint8_t*)(uintptr_t)rt_ptr(buf);
@@ -1667,7 +1865,6 @@ static void rt_sys_mkdir(rv_t* d, const rv_t* path, const rv_t* mode, const rv_t
    EBADF 9) and a directory on disk (else ENOTDIR 20, as for a tty). The directory's path comes from
    GetFinalPathNameByHandleW without its \\?\ prefix (\\?\UNC\ becomes \\), so Win32 still treats
    '/', '.' and '..' in the joined path as Linux does. 0 with *err set on failure. */
-static uint16_t rt_wjoin[32768];
 static const uint16_t* rt_at_path(const rv_t* dirfd, const uint16_t* w, uint64_t* err) {
     HANDLE h;
     DWORD info[13], n, skip = 0, i, k;
@@ -1722,7 +1919,6 @@ static void rt_sys_rmdir(rv_t* d, const rv_t* path, const rv_t* size) {
    std's unix Path::is_absolute does not accept that form, so env::current_dir answers NotFound
    (docs/upstream/syscalls-runtime.md, open question "Paths"). A directory name that is not valid
    UTF-16 (an unpaired surrogate) cannot be given in UTF-8 and is EIO. */
-static uint16_t rt_wcwd[32768];
 static void rt_sys_getcwd(rv_t* d, const rv_t* buf, const rv_t* size) {
     char* out = (char*)(uintptr_t)rt_ptr(buf);
     uint64_t n = rt_get_bits(size);
@@ -1776,8 +1972,110 @@ static void rt_repeat_big(rv_t* d, const rv_t* v, uint32_t esize, uint64_t count
 
 static void rt_finish(const rv_t* v) { rt_main_result = rt_get_bits(v) & 0xff; }
 
+/* ---- M4C: process inputs (docs/upstream/syscalls-runtime.md §4) ----
+   std::env reads the static _input_bounds (ItemId 2001, mir2c's StaticPointer(2001)) as six
+   pointers: [0] ARGUMENTS, the first byte of argv[0]'s string; [1] VARIABLES, the first byte of
+   envp[0]'s string (the end of the argument strings); [2] PAST_STRINGS; [3] ARGV, &argv[0];
+   [4] ENVP = ARGV + 8*(argc+1); [5] PAST_POINTERS. The strings are contiguous, each followed by
+   exactly one NUL, in pointer order; the pointers are argv[0..argc], NULL, envp[0..envc], NULL,
+   one run of words. As upstream's hosted runtime copies them into a fresh mapping, so does this,
+   from GetCommandLineW (split by the MSVC C runtime's rules) and GetEnvironmentStringsW (without
+   the "=C:=C:\..." entries), as UTF-8, and then makes the mapping read-only. */
+__declspec(dllimport) BOOL __stdcall VirtualProtect(void* addr, uint64_t size, DWORD protect, DWORD* old);
+static uint64_t rt_input_bounds[6];
+static uint64_t rt_wlen(const uint16_t* s) { uint64_t n = 0; while (s[n]) n++; return n; }
+/* the command line's arguments into out, each NUL-terminated; returns the count. out needs room
+   for 2 * (length + 1) units. argv[0] (the program): quotes toggle and are dropped, no escapes,
+   ends at an unquoted space or tab. Then: 2n backslashes and a quote give n backslashes and
+   toggle quoting; 2n+1 backslashes and a quote give n backslashes and a literal quote; two quotes
+   inside quotes give one quote; other backslashes are literal; unquoted spaces and tabs split. */
+static uint64_t rt_split_command_line(const uint16_t* p, uint16_t* out) {
+    uint64_t argc = 1, k = 0;
+    int quoted = 0;
+    for (; *p && (quoted || (*p != ' ' && *p != '\t')); p++) {
+        if (*p == '"') quoted = !quoted;
+        else out[k++] = *p;
+    }
+    out[k++] = 0;
+    quoted = 0;
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        argc++;
+        for (;;) {
+            uint64_t slashes = 0;
+            int copy = 1;
+            while (*p == '\\') { p++; slashes++; }
+            if (*p == '"') {
+                if (slashes % 2 == 0) {
+                    if (quoted && p[1] == '"') p++;
+                    else { copy = 0; quoted = !quoted; }
+                }
+                slashes /= 2;
+            }
+            while (slashes--) out[k++] = '\\';
+            if (!*p || (!quoted && (*p == ' ' || *p == '\t'))) break;
+            if (copy) out[k++] = *p;
+            p++;
+        }
+        out[k++] = 0;
+    }
+    return argc;
+}
+static uint64_t rt_utf8_len(const uint16_t* w, uint64_t n) {
+    return n ? (uint64_t)WideCharToMultiByte(65001, 0, w, (int)n, 0, 0, 0, 0) : 0;
+}
+static void rt_build_inputs(void) {
+    const uint16_t* cmd = GetCommandLineW();
+    uint16_t* env = GetEnvironmentStringsW();
+    uint64_t clen = rt_wlen(cmd), argc, envc = 0, bytes = 0, i, n, at, words;
+    uint16_t* args = (uint16_t*)VirtualAlloc(0, 4 * (clen + 1) + 8, 0x3000, 0x04);
+    const uint16_t* w;
+    uint8_t* block;
+    uint64_t* ptrs;
+    DWORD old;
+    if (!args) { rt_puts("rattle-win: out of memory\n"); ExitProcess(104); }
+    argc = rt_split_command_line(cmd, args);
+    for (i = 0, w = args; i < argc; i++, w += n + 1) { n = rt_wlen(w); bytes += rt_utf8_len(w, n) + 1; }
+    for (w = env; w && *w; w += n + 1) {
+        n = rt_wlen(w);
+        if (*w != '=') { envc++; bytes += rt_utf8_len(w, n) + 1; }
+    }
+    words = argc + 1 + envc + 1;
+    block = (uint8_t*)VirtualAlloc(0, rt_up(bytes, 8) + 8 * words, 0x3000, 0x04);
+    if (!block) { rt_puts("rattle-win: out of memory\n"); ExitProcess(104); }
+    ptrs = (uint64_t*)(block + rt_up(bytes, 8));
+    at = 0;
+    for (i = 0, w = args; i < argc; i++, w += n + 1) {
+        n = rt_wlen(w);
+        ptrs[i] = (uint64_t)(uintptr_t)(block + at);
+        if (n) at += (uint64_t)WideCharToMultiByte(65001, 0, w, (int)n, (char*)block + at, (int)(bytes - at), 0, 0);
+        block[at++] = 0;
+    }
+    ptrs[argc] = 0;
+    rt_input_bounds[1] = (uint64_t)(uintptr_t)(block + at);           /* VARIABLES */
+    for (i = 0, w = env; w && *w; w += n + 1) {
+        n = rt_wlen(w);
+        if (*w == '=') continue;
+        ptrs[argc + 1 + i++] = (uint64_t)(uintptr_t)(block + at);
+        at += (uint64_t)WideCharToMultiByte(65001, 0, w, (int)n, (char*)block + at, (int)(bytes - at), 0, 0);
+        block[at++] = 0;
+    }
+    ptrs[argc + 1 + envc] = 0;
+    rt_input_bounds[0] = (uint64_t)(uintptr_t)block;                   /* ARGUMENTS */
+    rt_input_bounds[2] = (uint64_t)(uintptr_t)(block + at);           /* PAST_STRINGS */
+    rt_input_bounds[3] = (uint64_t)(uintptr_t)ptrs;                   /* ARGV */
+    rt_input_bounds[4] = (uint64_t)(uintptr_t)(ptrs + argc + 1);      /* ENVP */
+    rt_input_bounds[5] = (uint64_t)(uintptr_t)(ptrs + words);         /* PAST_POINTERS */
+    VirtualProtect(block, rt_up(bytes, 8) + 8 * words, 0x02 /* PAGE_READONLY */, &old);
+    VirtualFree(args, 0, 0x8000);
+    if (env) FreeEnvironmentStringsW(env);
+}
+
 void rattle_user_main(void);
 void rattle_start(void) {
+    rt_thread_init();
+    rt_build_inputs();
     rattle_user_main();
     ExitProcess((unsigned int)rt_main_result);
 }

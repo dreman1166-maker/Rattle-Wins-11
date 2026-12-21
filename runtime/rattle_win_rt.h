@@ -280,7 +280,7 @@ static int64_t rt_sext(uint64_t v, uint32_t bits) {
 }
 static void rt_panic(const char* what) { rt_puts("rattle-win: panic: "); rt_puts(what); rt_puts("\n"); ExitProcess(134); }
 
-enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_MIN, OP_MAX };
+enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_MIN, OP_MAX, OP_ROTL, OP_ROTR };
 
 /* Whether x op y (op Add, Sub or Mul; operands masked to `bits`) is inexact in the type, with
    r the wrapped result. Signed checks work on the bits alone: redoing the operation in int64_t
@@ -341,6 +341,11 @@ static void rt_binary(rv_t* d, int op, int mode, uint32_t bits, int is_signed, c
     /* integer Min/Max (Strict only; mir2c refuses other modes): signed or unsigned per type */
     case OP_MIN: r = (is_signed ? rt_sext(y,bits) < rt_sext(x,bits) : y < x) ? y : x; break;
     case OP_MAX: r = (is_signed ? rt_sext(x,bits) < rt_sext(y,bits) : x < y) ? y : x; break;
+    /* rotates (upstream bitwise + shift_amount(Wrapping)): the amount's low 8 bits, masked with
+       bits-1 (y is already masked to `bits`, which keeps those low bits); n == 0 is the value
+       itself, so the complementary shift by `bits` (undefined in C at 64) never happens */
+    case OP_ROTL: { uint32_t n = (uint32_t)(y & (bits - 1)); r = n ? ((x << n) | (x >> (bits - n))) & m : x; } break;
+    case OP_ROTR: { uint32_t n = (uint32_t)(y & (bits - 1)); r = n ? ((x >> n) | (x << (bits - n))) & m : x; } break;
     }
     rt_scalar(d, r);
 }
@@ -351,7 +356,7 @@ static void rt_not(rv_t* d, uint32_t bits, int is_bool, const rv_t* a) {
 /* integer unary ops other than Not, per upstream interpreter int_unary: Neg is exact (overflow,
    i.e. -MIN or the negation of a nonzero unsigned, panics like a Strict binary op); the rest are
    the operand's type, wrapped: bit counts (capped at the width), byte swap and bit reversal. */
-enum { OPU_NEG, OPU_CLZ, OPU_CTZ, OPU_POPCNT, OPU_BSWAP, OPU_BITREV };
+enum { OPU_NEG, OPU_CLZ, OPU_CTZ, OPU_POPCNT, OPU_BSWAP, OPU_BITREV, OPU_ABS };
 static void rt_unary_int(rv_t* d, int op, uint32_t bits, int is_signed, const rv_t* a) {
     uint64_t m = rt_mask(bits), x = rt_get_bits(a) & m, r = 0;
     uint32_t i;
@@ -364,6 +369,8 @@ static void rt_unary_int(rv_t* d, int op, uint32_t bits, int is_signed, const rv
     case OPU_POPCNT: for (i = 0; i < bits; i++) r += (x >> i) & 1; break;
     case OPU_BSWAP: for (i = 0; i < bits / 8; i++) r |= ((x >> (8 * i)) & 0xff) << (bits - 8 - 8 * i); break;
     case OPU_BITREV: for (i = 0; i < bits; i++) r |= ((x >> i) & 1) << (bits - 1 - i); break;
+    /* Abs(Wrapping), signed only (mir2c refuses the rest): |x| wrapped, so MIN stays MIN */
+    case OPU_ABS: r = (x >> (bits - 1)) & 1 ? (0 - x) & m : x; break;
     default: rt_panic("unary op");
     }
     rt_scalar(d, r & m);

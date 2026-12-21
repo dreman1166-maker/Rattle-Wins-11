@@ -1,0 +1,241 @@
+// M3 targeted regression (mir2c binary ops RotateLeft/RotateRight): uN/iN::rotate_left and
+// rotate_right at 8, 16, 32 and 64 bits plus usize/isize, each through core's rotate intrinsics.
+// Contract (upstream interpreter operators.rt bitwise + shift_amount(Wrapping)): the u32 amount is
+// reduced to its low 8 bits, then masked with width-1, and the bits rotate within the type's width;
+// signed types rotate their two's-complement bits. Amounts per type: 0, 1, width-1, width,
+// width+1, 2*width+3, 255, 256, u32::MAX. Expected values computed independently (Python), not by
+// mir2c. Memory only: nothing is created, changed or printed. Exit 210 if all 180 checks hold,
+// else the number (1-180) of the first failure.
+#![dialect(Rust)]
+
+#[inline(never)] fn rl_u8(v: u8, n: u32) -> u8 { v.rotate_left(n) }
+#[inline(never)] fn rr_u8(v: u8, n: u32) -> u8 { v.rotate_right(n) }
+#[inline(never)] fn rl_u16(v: u16, n: u32) -> u16 { v.rotate_left(n) }
+#[inline(never)] fn rr_u16(v: u16, n: u32) -> u16 { v.rotate_right(n) }
+#[inline(never)] fn rl_u32(v: u32, n: u32) -> u32 { v.rotate_left(n) }
+#[inline(never)] fn rr_u32(v: u32, n: u32) -> u32 { v.rotate_right(n) }
+#[inline(never)] fn rl_u64(v: u64, n: u32) -> u64 { v.rotate_left(n) }
+#[inline(never)] fn rr_u64(v: u64, n: u32) -> u64 { v.rotate_right(n) }
+#[inline(never)] fn rl_usize(v: usize, n: u32) -> usize { v.rotate_left(n) }
+#[inline(never)] fn rr_usize(v: usize, n: u32) -> usize { v.rotate_right(n) }
+#[inline(never)] fn rl_i8(v: i8, n: u32) -> i8 { v.rotate_left(n) }
+#[inline(never)] fn rr_i8(v: i8, n: u32) -> i8 { v.rotate_right(n) }
+#[inline(never)] fn rl_i16(v: i16, n: u32) -> i16 { v.rotate_left(n) }
+#[inline(never)] fn rr_i16(v: i16, n: u32) -> i16 { v.rotate_right(n) }
+#[inline(never)] fn rl_i32(v: i32, n: u32) -> i32 { v.rotate_left(n) }
+#[inline(never)] fn rr_i32(v: i32, n: u32) -> i32 { v.rotate_right(n) }
+#[inline(never)] fn rl_i64(v: i64, n: u32) -> i64 { v.rotate_left(n) }
+#[inline(never)] fn rr_i64(v: i64, n: u32) -> i64 { v.rotate_right(n) }
+#[inline(never)] fn rl_isize(v: isize, n: u32) -> isize { v.rotate_left(n) }
+#[inline(never)] fn rr_isize(v: isize, n: u32) -> isize { v.rotate_right(n) }
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+fn main() {
+    let mut f = 0;
+
+    let v = 0xb1u8;
+    check(&mut f, 1, rl_u8(v, 0) == 0xb1u8);
+    check(&mut f, 2, rr_u8(v, 0) == 0xb1u8);
+    check(&mut f, 3, rl_u8(v, 1) == 0x63u8);
+    check(&mut f, 4, rr_u8(v, 1) == 0xd8u8);
+    check(&mut f, 5, rl_u8(v, 7) == 0xd8u8);
+    check(&mut f, 6, rr_u8(v, 7) == 0x63u8);
+    check(&mut f, 7, rl_u8(v, 8) == 0xb1u8);
+    check(&mut f, 8, rr_u8(v, 8) == 0xb1u8);
+    check(&mut f, 9, rl_u8(v, 9) == 0x63u8);
+    check(&mut f, 10, rr_u8(v, 9) == 0xd8u8);
+    check(&mut f, 11, rl_u8(v, 19) == 0x8du8);
+    check(&mut f, 12, rr_u8(v, 19) == 0x36u8);
+    check(&mut f, 13, rl_u8(v, 255) == 0xd8u8);
+    check(&mut f, 14, rr_u8(v, 255) == 0x63u8);
+    check(&mut f, 15, rl_u8(v, 256) == 0xb1u8);
+    check(&mut f, 16, rr_u8(v, 256) == 0xb1u8);
+    check(&mut f, 17, rl_u8(v, 4294967295) == 0xd8u8);
+    check(&mut f, 18, rr_u8(v, 4294967295) == 0x63u8);
+
+    let v = 0xb1c3u16;
+    check(&mut f, 19, rl_u16(v, 0) == 0xb1c3u16);
+    check(&mut f, 20, rr_u16(v, 0) == 0xb1c3u16);
+    check(&mut f, 21, rl_u16(v, 1) == 0x6387u16);
+    check(&mut f, 22, rr_u16(v, 1) == 0xd8e1u16);
+    check(&mut f, 23, rl_u16(v, 15) == 0xd8e1u16);
+    check(&mut f, 24, rr_u16(v, 15) == 0x6387u16);
+    check(&mut f, 25, rl_u16(v, 16) == 0xb1c3u16);
+    check(&mut f, 26, rr_u16(v, 16) == 0xb1c3u16);
+    check(&mut f, 27, rl_u16(v, 17) == 0x6387u16);
+    check(&mut f, 28, rr_u16(v, 17) == 0xd8e1u16);
+    check(&mut f, 29, rl_u16(v, 35) == 0x8e1du16);
+    check(&mut f, 30, rr_u16(v, 35) == 0x7638u16);
+    check(&mut f, 31, rl_u16(v, 255) == 0xd8e1u16);
+    check(&mut f, 32, rr_u16(v, 255) == 0x6387u16);
+    check(&mut f, 33, rl_u16(v, 256) == 0xb1c3u16);
+    check(&mut f, 34, rr_u16(v, 256) == 0xb1c3u16);
+    check(&mut f, 35, rl_u16(v, 4294967295) == 0xd8e1u16);
+    check(&mut f, 36, rr_u16(v, 4294967295) == 0x6387u16);
+
+    let v = 0x9e37_79b9u32;
+    check(&mut f, 37, rl_u32(v, 0) == 0x9e37_79b9u32);
+    check(&mut f, 38, rr_u32(v, 0) == 0x9e37_79b9u32);
+    check(&mut f, 39, rl_u32(v, 1) == 0x3c6e_f373u32);
+    check(&mut f, 40, rr_u32(v, 1) == 0xcf1b_bcdcu32);
+    check(&mut f, 41, rl_u32(v, 31) == 0xcf1b_bcdcu32);
+    check(&mut f, 42, rr_u32(v, 31) == 0x3c6e_f373u32);
+    check(&mut f, 43, rl_u32(v, 32) == 0x9e37_79b9u32);
+    check(&mut f, 44, rr_u32(v, 32) == 0x9e37_79b9u32);
+    check(&mut f, 45, rl_u32(v, 33) == 0x3c6e_f373u32);
+    check(&mut f, 46, rr_u32(v, 33) == 0xcf1b_bcdcu32);
+    check(&mut f, 47, rl_u32(v, 67) == 0xf1bb_cdccu32);
+    check(&mut f, 48, rr_u32(v, 67) == 0x33c6_ef37u32);
+    check(&mut f, 49, rl_u32(v, 255) == 0xcf1b_bcdcu32);
+    check(&mut f, 50, rr_u32(v, 255) == 0x3c6e_f373u32);
+    check(&mut f, 51, rl_u32(v, 256) == 0x9e37_79b9u32);
+    check(&mut f, 52, rr_u32(v, 256) == 0x9e37_79b9u32);
+    check(&mut f, 53, rl_u32(v, 4294967295) == 0xcf1b_bcdcu32);
+    check(&mut f, 54, rr_u32(v, 4294967295) == 0x3c6e_f373u32);
+
+    let v = 0x9e37_79b9_7f4a_7c15u64;
+    check(&mut f, 55, rl_u64(v, 0) == 0x9e37_79b9_7f4a_7c15u64);
+    check(&mut f, 56, rr_u64(v, 0) == 0x9e37_79b9_7f4a_7c15u64);
+    check(&mut f, 57, rl_u64(v, 1) == 0x3c6e_f372_fe94_f82bu64);
+    check(&mut f, 58, rr_u64(v, 1) == 0xcf1b_bcdc_bfa5_3e0au64);
+    check(&mut f, 59, rl_u64(v, 63) == 0xcf1b_bcdc_bfa5_3e0au64);
+    check(&mut f, 60, rr_u64(v, 63) == 0x3c6e_f372_fe94_f82bu64);
+    check(&mut f, 61, rl_u64(v, 64) == 0x9e37_79b9_7f4a_7c15u64);
+    check(&mut f, 62, rr_u64(v, 64) == 0x9e37_79b9_7f4a_7c15u64);
+    check(&mut f, 63, rl_u64(v, 65) == 0x3c6e_f372_fe94_f82bu64);
+    check(&mut f, 64, rr_u64(v, 65) == 0xcf1b_bcdc_bfa5_3e0au64);
+    check(&mut f, 65, rl_u64(v, 131) == 0xf1bb_cdcb_fa53_e0acu64);
+    check(&mut f, 66, rr_u64(v, 131) == 0xb3c6_ef37_2fe9_4f82u64);
+    check(&mut f, 67, rl_u64(v, 255) == 0xcf1b_bcdc_bfa5_3e0au64);
+    check(&mut f, 68, rr_u64(v, 255) == 0x3c6e_f372_fe94_f82bu64);
+    check(&mut f, 69, rl_u64(v, 256) == 0x9e37_79b9_7f4a_7c15u64);
+    check(&mut f, 70, rr_u64(v, 256) == 0x9e37_79b9_7f4a_7c15u64);
+    check(&mut f, 71, rl_u64(v, 4294967295) == 0xcf1b_bcdc_bfa5_3e0au64);
+    check(&mut f, 72, rr_u64(v, 4294967295) == 0x3c6e_f372_fe94_f82bu64);
+
+    let v = 0x0123_4567_89ab_cdefusize;
+    check(&mut f, 73, rl_usize(v, 0) == 0x0123_4567_89ab_cdefusize);
+    check(&mut f, 74, rr_usize(v, 0) == 0x0123_4567_89ab_cdefusize);
+    check(&mut f, 75, rl_usize(v, 1) == 0x0246_8acf_1357_9bdeusize);
+    check(&mut f, 76, rr_usize(v, 1) == 0x8091_a2b3_c4d5_e6f7usize);
+    check(&mut f, 77, rl_usize(v, 63) == 0x8091_a2b3_c4d5_e6f7usize);
+    check(&mut f, 78, rr_usize(v, 63) == 0x0246_8acf_1357_9bdeusize);
+    check(&mut f, 79, rl_usize(v, 64) == 0x0123_4567_89ab_cdefusize);
+    check(&mut f, 80, rr_usize(v, 64) == 0x0123_4567_89ab_cdefusize);
+    check(&mut f, 81, rl_usize(v, 65) == 0x0246_8acf_1357_9bdeusize);
+    check(&mut f, 82, rr_usize(v, 65) == 0x8091_a2b3_c4d5_e6f7usize);
+    check(&mut f, 83, rl_usize(v, 131) == 0x091a_2b3c_4d5e_6f78usize);
+    check(&mut f, 84, rr_usize(v, 131) == 0xe024_68ac_f135_79bdusize);
+    check(&mut f, 85, rl_usize(v, 255) == 0x8091_a2b3_c4d5_e6f7usize);
+    check(&mut f, 86, rr_usize(v, 255) == 0x0246_8acf_1357_9bdeusize);
+    check(&mut f, 87, rl_usize(v, 256) == 0x0123_4567_89ab_cdefusize);
+    check(&mut f, 88, rr_usize(v, 256) == 0x0123_4567_89ab_cdefusize);
+    check(&mut f, 89, rl_usize(v, 4294967295) == 0x8091_a2b3_c4d5_e6f7usize);
+    check(&mut f, 90, rr_usize(v, 4294967295) == 0x0246_8acf_1357_9bdeusize);
+
+    let v = (0xb1u8 as i8);
+    check(&mut f, 91, rl_i8(v, 0) == (0xb1u8 as i8));
+    check(&mut f, 92, rr_i8(v, 0) == (0xb1u8 as i8));
+    check(&mut f, 93, rl_i8(v, 1) == (0x63u8 as i8));
+    check(&mut f, 94, rr_i8(v, 1) == (0xd8u8 as i8));
+    check(&mut f, 95, rl_i8(v, 7) == (0xd8u8 as i8));
+    check(&mut f, 96, rr_i8(v, 7) == (0x63u8 as i8));
+    check(&mut f, 97, rl_i8(v, 8) == (0xb1u8 as i8));
+    check(&mut f, 98, rr_i8(v, 8) == (0xb1u8 as i8));
+    check(&mut f, 99, rl_i8(v, 9) == (0x63u8 as i8));
+    check(&mut f, 100, rr_i8(v, 9) == (0xd8u8 as i8));
+    check(&mut f, 101, rl_i8(v, 19) == (0x8du8 as i8));
+    check(&mut f, 102, rr_i8(v, 19) == (0x36u8 as i8));
+    check(&mut f, 103, rl_i8(v, 255) == (0xd8u8 as i8));
+    check(&mut f, 104, rr_i8(v, 255) == (0x63u8 as i8));
+    check(&mut f, 105, rl_i8(v, 256) == (0xb1u8 as i8));
+    check(&mut f, 106, rr_i8(v, 256) == (0xb1u8 as i8));
+    check(&mut f, 107, rl_i8(v, 4294967295) == (0xd8u8 as i8));
+    check(&mut f, 108, rr_i8(v, 4294967295) == (0x63u8 as i8));
+
+    let v = (0xb1c3u16 as i16);
+    check(&mut f, 109, rl_i16(v, 0) == (0xb1c3u16 as i16));
+    check(&mut f, 110, rr_i16(v, 0) == (0xb1c3u16 as i16));
+    check(&mut f, 111, rl_i16(v, 1) == (0x6387u16 as i16));
+    check(&mut f, 112, rr_i16(v, 1) == (0xd8e1u16 as i16));
+    check(&mut f, 113, rl_i16(v, 15) == (0xd8e1u16 as i16));
+    check(&mut f, 114, rr_i16(v, 15) == (0x6387u16 as i16));
+    check(&mut f, 115, rl_i16(v, 16) == (0xb1c3u16 as i16));
+    check(&mut f, 116, rr_i16(v, 16) == (0xb1c3u16 as i16));
+    check(&mut f, 117, rl_i16(v, 17) == (0x6387u16 as i16));
+    check(&mut f, 118, rr_i16(v, 17) == (0xd8e1u16 as i16));
+    check(&mut f, 119, rl_i16(v, 35) == (0x8e1du16 as i16));
+    check(&mut f, 120, rr_i16(v, 35) == (0x7638u16 as i16));
+    check(&mut f, 121, rl_i16(v, 255) == (0xd8e1u16 as i16));
+    check(&mut f, 122, rr_i16(v, 255) == (0x6387u16 as i16));
+    check(&mut f, 123, rl_i16(v, 256) == (0xb1c3u16 as i16));
+    check(&mut f, 124, rr_i16(v, 256) == (0xb1c3u16 as i16));
+    check(&mut f, 125, rl_i16(v, 4294967295) == (0xd8e1u16 as i16));
+    check(&mut f, 126, rr_i16(v, 4294967295) == (0x6387u16 as i16));
+
+    let v = (0x9e37_79b9u32 as i32);
+    check(&mut f, 127, rl_i32(v, 0) == (0x9e37_79b9u32 as i32));
+    check(&mut f, 128, rr_i32(v, 0) == (0x9e37_79b9u32 as i32));
+    check(&mut f, 129, rl_i32(v, 1) == (0x3c6e_f373u32 as i32));
+    check(&mut f, 130, rr_i32(v, 1) == (0xcf1b_bcdcu32 as i32));
+    check(&mut f, 131, rl_i32(v, 31) == (0xcf1b_bcdcu32 as i32));
+    check(&mut f, 132, rr_i32(v, 31) == (0x3c6e_f373u32 as i32));
+    check(&mut f, 133, rl_i32(v, 32) == (0x9e37_79b9u32 as i32));
+    check(&mut f, 134, rr_i32(v, 32) == (0x9e37_79b9u32 as i32));
+    check(&mut f, 135, rl_i32(v, 33) == (0x3c6e_f373u32 as i32));
+    check(&mut f, 136, rr_i32(v, 33) == (0xcf1b_bcdcu32 as i32));
+    check(&mut f, 137, rl_i32(v, 67) == (0xf1bb_cdccu32 as i32));
+    check(&mut f, 138, rr_i32(v, 67) == (0x33c6_ef37u32 as i32));
+    check(&mut f, 139, rl_i32(v, 255) == (0xcf1b_bcdcu32 as i32));
+    check(&mut f, 140, rr_i32(v, 255) == (0x3c6e_f373u32 as i32));
+    check(&mut f, 141, rl_i32(v, 256) == (0x9e37_79b9u32 as i32));
+    check(&mut f, 142, rr_i32(v, 256) == (0x9e37_79b9u32 as i32));
+    check(&mut f, 143, rl_i32(v, 4294967295) == (0xcf1b_bcdcu32 as i32));
+    check(&mut f, 144, rr_i32(v, 4294967295) == (0x3c6e_f373u32 as i32));
+
+    let v = (0x9e37_79b9_7f4a_7c15u64 as i64);
+    check(&mut f, 145, rl_i64(v, 0) == (0x9e37_79b9_7f4a_7c15u64 as i64));
+    check(&mut f, 146, rr_i64(v, 0) == (0x9e37_79b9_7f4a_7c15u64 as i64));
+    check(&mut f, 147, rl_i64(v, 1) == (0x3c6e_f372_fe94_f82bu64 as i64));
+    check(&mut f, 148, rr_i64(v, 1) == (0xcf1b_bcdc_bfa5_3e0au64 as i64));
+    check(&mut f, 149, rl_i64(v, 63) == (0xcf1b_bcdc_bfa5_3e0au64 as i64));
+    check(&mut f, 150, rr_i64(v, 63) == (0x3c6e_f372_fe94_f82bu64 as i64));
+    check(&mut f, 151, rl_i64(v, 64) == (0x9e37_79b9_7f4a_7c15u64 as i64));
+    check(&mut f, 152, rr_i64(v, 64) == (0x9e37_79b9_7f4a_7c15u64 as i64));
+    check(&mut f, 153, rl_i64(v, 65) == (0x3c6e_f372_fe94_f82bu64 as i64));
+    check(&mut f, 154, rr_i64(v, 65) == (0xcf1b_bcdc_bfa5_3e0au64 as i64));
+    check(&mut f, 155, rl_i64(v, 131) == (0xf1bb_cdcb_fa53_e0acu64 as i64));
+    check(&mut f, 156, rr_i64(v, 131) == (0xb3c6_ef37_2fe9_4f82u64 as i64));
+    check(&mut f, 157, rl_i64(v, 255) == (0xcf1b_bcdc_bfa5_3e0au64 as i64));
+    check(&mut f, 158, rr_i64(v, 255) == (0x3c6e_f372_fe94_f82bu64 as i64));
+    check(&mut f, 159, rl_i64(v, 256) == (0x9e37_79b9_7f4a_7c15u64 as i64));
+    check(&mut f, 160, rr_i64(v, 256) == (0x9e37_79b9_7f4a_7c15u64 as i64));
+    check(&mut f, 161, rl_i64(v, 4294967295) == (0xcf1b_bcdc_bfa5_3e0au64 as i64));
+    check(&mut f, 162, rr_i64(v, 4294967295) == (0x3c6e_f372_fe94_f82bu64 as i64));
+
+    let v = (0xfedc_ba98_7654_3210usize as isize);
+    check(&mut f, 163, rl_isize(v, 0) == (0xfedc_ba98_7654_3210usize as isize));
+    check(&mut f, 164, rr_isize(v, 0) == (0xfedc_ba98_7654_3210usize as isize));
+    check(&mut f, 165, rl_isize(v, 1) == (0xfdb9_7530_eca8_6421usize as isize));
+    check(&mut f, 166, rr_isize(v, 1) == (0x7f6e_5d4c_3b2a_1908usize as isize));
+    check(&mut f, 167, rl_isize(v, 63) == (0x7f6e_5d4c_3b2a_1908usize as isize));
+    check(&mut f, 168, rr_isize(v, 63) == (0xfdb9_7530_eca8_6421usize as isize));
+    check(&mut f, 169, rl_isize(v, 64) == (0xfedc_ba98_7654_3210usize as isize));
+    check(&mut f, 170, rr_isize(v, 64) == (0xfedc_ba98_7654_3210usize as isize));
+    check(&mut f, 171, rl_isize(v, 65) == (0xfdb9_7530_eca8_6421usize as isize));
+    check(&mut f, 172, rr_isize(v, 65) == (0x7f6e_5d4c_3b2a_1908usize as isize));
+    check(&mut f, 173, rl_isize(v, 131) == (0xf6e5_d4c3_b2a1_9087usize as isize));
+    check(&mut f, 174, rr_isize(v, 131) == (0x1fdb_9753_0eca_8642usize as isize));
+    check(&mut f, 175, rl_isize(v, 255) == (0x7f6e_5d4c_3b2a_1908usize as isize));
+    check(&mut f, 176, rr_isize(v, 255) == (0xfdb9_7530_eca8_6421usize as isize));
+    check(&mut f, 177, rl_isize(v, 256) == (0xfedc_ba98_7654_3210usize as isize));
+    check(&mut f, 178, rr_isize(v, 256) == (0xfedc_ba98_7654_3210usize as isize));
+    check(&mut f, 179, rl_isize(v, 4294967295) == (0x7f6e_5d4c_3b2a_1908usize as isize));
+    check(&mut f, 180, rr_isize(v, 4294967295) == (0xfdb9_7530_eca8_6421usize as isize));
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

@@ -1,0 +1,150 @@
+// M3 targeted regression (mir2c unary op Abs, Wrapping mode): iN::unsigned_abs, wrapping_abs,
+// checked_abs, overflowing_abs and abs at 8, 16, 32, 64 bits and isize. All of them reach MIR's
+// Abs(Wrapping) through core's wrapping_abs intrinsic (abs() via checked_abs). Contract (upstream
+// interpreter int_unary + int_result(Wrapping)): |x| wrapped to the type, so wrapping_abs(MIN) is
+// MIN and unsigned_abs(MIN) is 2^(w-1). Values per type: MIN, MIN+1, -1, 0, 1, a mid negative,
+// MAX. Expected values computed independently (Python). Memory only: nothing is created, changed
+// or printed. Exit 210 if all 100 checks hold, else the number (1-100) of the first failure.
+#![dialect(Rust)]
+
+#[inline(never)] fn ua_i8(v: i8) -> u8 { v.unsigned_abs() }
+#[inline(never)] fn wa_i8(v: i8) -> i8 { v.wrapping_abs() }
+#[inline(never)] fn ca_i8(v: i8) -> Option<i8> { v.checked_abs() }
+#[inline(never)] fn oa_i8(v: i8) -> (i8, bool) { v.overflowing_abs() }
+#[inline(never)] fn ab_i8(v: i8) -> i8 { v.abs() }
+#[inline(never)] fn ua_i16(v: i16) -> u16 { v.unsigned_abs() }
+#[inline(never)] fn wa_i16(v: i16) -> i16 { v.wrapping_abs() }
+#[inline(never)] fn ca_i16(v: i16) -> Option<i16> { v.checked_abs() }
+#[inline(never)] fn oa_i16(v: i16) -> (i16, bool) { v.overflowing_abs() }
+#[inline(never)] fn ab_i16(v: i16) -> i16 { v.abs() }
+#[inline(never)] fn ua_i32(v: i32) -> u32 { v.unsigned_abs() }
+#[inline(never)] fn wa_i32(v: i32) -> i32 { v.wrapping_abs() }
+#[inline(never)] fn ca_i32(v: i32) -> Option<i32> { v.checked_abs() }
+#[inline(never)] fn oa_i32(v: i32) -> (i32, bool) { v.overflowing_abs() }
+#[inline(never)] fn ab_i32(v: i32) -> i32 { v.abs() }
+#[inline(never)] fn ua_i64(v: i64) -> u64 { v.unsigned_abs() }
+#[inline(never)] fn wa_i64(v: i64) -> i64 { v.wrapping_abs() }
+#[inline(never)] fn ca_i64(v: i64) -> Option<i64> { v.checked_abs() }
+#[inline(never)] fn oa_i64(v: i64) -> (i64, bool) { v.overflowing_abs() }
+#[inline(never)] fn ab_i64(v: i64) -> i64 { v.abs() }
+#[inline(never)] fn ua_isize(v: isize) -> usize { v.unsigned_abs() }
+#[inline(never)] fn wa_isize(v: isize) -> isize { v.wrapping_abs() }
+#[inline(never)] fn ca_isize(v: isize) -> Option<isize> { v.checked_abs() }
+#[inline(never)] fn oa_isize(v: isize) -> (isize, bool) { v.overflowing_abs() }
+#[inline(never)] fn ab_isize(v: isize) -> isize { v.abs() }
+
+#[inline(never)]
+fn check(first: &mut i32, n: i32, ok: bool) {
+    if !ok && *first == 0 { *first = n; }
+}
+
+fn main() {
+    let mut f = 0;
+
+    check(&mut f, 1, ua_i8(i8::MIN) == 0x80u8);
+    check(&mut f, 2, wa_i8(i8::MIN) == i8::MIN);
+    check(&mut f, 3, ua_i8(i8::MIN + 1) == 0x7fu8);
+    check(&mut f, 4, wa_i8(i8::MIN + 1) == 127);
+    check(&mut f, 5, ua_i8(-1) == 0x01u8);
+    check(&mut f, 6, wa_i8(-1) == 1);
+    check(&mut f, 7, ua_i8(0) == 0x00u8);
+    check(&mut f, 8, wa_i8(0) == 0);
+    check(&mut f, 9, ua_i8(1) == 0x01u8);
+    check(&mut f, 10, wa_i8(1) == 1);
+    check(&mut f, 11, ua_i8(-90) == 0x5au8);
+    check(&mut f, 12, wa_i8(-90) == 90);
+    check(&mut f, 13, ua_i8(i8::MAX) == 0x7fu8);
+    check(&mut f, 14, wa_i8(i8::MAX) == 127);
+    check(&mut f, 15, ca_i8(i8::MIN).is_none());
+    check(&mut f, 16, ca_i8(-90) == Some(90));
+    check(&mut f, 17, oa_i8(i8::MIN) == (i8::MIN, true));
+    check(&mut f, 18, oa_i8(-7) == (7, false));
+    check(&mut f, 19, ab_i8(i8::MIN + 1) == i8::MAX);
+    check(&mut f, 20, ab_i8(-9) == 9 && ab_i8(0) == 0 && ab_i8(i8::MAX) == i8::MAX);
+
+    check(&mut f, 21, ua_i16(i16::MIN) == 0x8000u16);
+    check(&mut f, 22, wa_i16(i16::MIN) == i16::MIN);
+    check(&mut f, 23, ua_i16(i16::MIN + 1) == 0x7fffu16);
+    check(&mut f, 24, wa_i16(i16::MIN + 1) == 32767);
+    check(&mut f, 25, ua_i16(-1) == 0x0001u16);
+    check(&mut f, 26, wa_i16(-1) == 1);
+    check(&mut f, 27, ua_i16(0) == 0x0000u16);
+    check(&mut f, 28, wa_i16(0) == 0);
+    check(&mut f, 29, ua_i16(1) == 0x0001u16);
+    check(&mut f, 30, wa_i16(1) == 1);
+    check(&mut f, 31, ua_i16(-4660) == 0x1234u16);
+    check(&mut f, 32, wa_i16(-4660) == 4660);
+    check(&mut f, 33, ua_i16(i16::MAX) == 0x7fffu16);
+    check(&mut f, 34, wa_i16(i16::MAX) == 32767);
+    check(&mut f, 35, ca_i16(i16::MIN).is_none());
+    check(&mut f, 36, ca_i16(-4660) == Some(4660));
+    check(&mut f, 37, oa_i16(i16::MIN) == (i16::MIN, true));
+    check(&mut f, 38, oa_i16(-7) == (7, false));
+    check(&mut f, 39, ab_i16(i16::MIN + 1) == i16::MAX);
+    check(&mut f, 40, ab_i16(-9) == 9 && ab_i16(0) == 0 && ab_i16(i16::MAX) == i16::MAX);
+
+    check(&mut f, 41, ua_i32(i32::MIN) == 0x8000_0000u32);
+    check(&mut f, 42, wa_i32(i32::MIN) == i32::MIN);
+    check(&mut f, 43, ua_i32(i32::MIN + 1) == 0x7fff_ffffu32);
+    check(&mut f, 44, wa_i32(i32::MIN + 1) == 2147483647);
+    check(&mut f, 45, ua_i32(-1) == 0x0000_0001u32);
+    check(&mut f, 46, wa_i32(-1) == 1);
+    check(&mut f, 47, ua_i32(0) == 0x0000_0000u32);
+    check(&mut f, 48, wa_i32(0) == 0);
+    check(&mut f, 49, ua_i32(1) == 0x0000_0001u32);
+    check(&mut f, 50, wa_i32(1) == 1);
+    check(&mut f, 51, ua_i32(-4660) == 0x0000_1234u32);
+    check(&mut f, 52, wa_i32(-4660) == 4660);
+    check(&mut f, 53, ua_i32(i32::MAX) == 0x7fff_ffffu32);
+    check(&mut f, 54, wa_i32(i32::MAX) == 2147483647);
+    check(&mut f, 55, ca_i32(i32::MIN).is_none());
+    check(&mut f, 56, ca_i32(-4660) == Some(4660));
+    check(&mut f, 57, oa_i32(i32::MIN) == (i32::MIN, true));
+    check(&mut f, 58, oa_i32(-7) == (7, false));
+    check(&mut f, 59, ab_i32(i32::MIN + 1) == i32::MAX);
+    check(&mut f, 60, ab_i32(-9) == 9 && ab_i32(0) == 0 && ab_i32(i32::MAX) == i32::MAX);
+
+    check(&mut f, 61, ua_i64(i64::MIN) == 0x8000_0000_0000_0000u64);
+    check(&mut f, 62, wa_i64(i64::MIN) == i64::MIN);
+    check(&mut f, 63, ua_i64(i64::MIN + 1) == 0x7fff_ffff_ffff_ffffu64);
+    check(&mut f, 64, wa_i64(i64::MIN + 1) == 9223372036854775807);
+    check(&mut f, 65, ua_i64(-1) == 0x0000_0000_0000_0001u64);
+    check(&mut f, 66, wa_i64(-1) == 1);
+    check(&mut f, 67, ua_i64(0) == 0x0000_0000_0000_0000u64);
+    check(&mut f, 68, wa_i64(0) == 0);
+    check(&mut f, 69, ua_i64(1) == 0x0000_0000_0000_0001u64);
+    check(&mut f, 70, wa_i64(1) == 1);
+    check(&mut f, 71, ua_i64(-4660) == 0x0000_0000_0000_1234u64);
+    check(&mut f, 72, wa_i64(-4660) == 4660);
+    check(&mut f, 73, ua_i64(i64::MAX) == 0x7fff_ffff_ffff_ffffu64);
+    check(&mut f, 74, wa_i64(i64::MAX) == 9223372036854775807);
+    check(&mut f, 75, ca_i64(i64::MIN).is_none());
+    check(&mut f, 76, ca_i64(-4660) == Some(4660));
+    check(&mut f, 77, oa_i64(i64::MIN) == (i64::MIN, true));
+    check(&mut f, 78, oa_i64(-7) == (7, false));
+    check(&mut f, 79, ab_i64(i64::MIN + 1) == i64::MAX);
+    check(&mut f, 80, ab_i64(-9) == 9 && ab_i64(0) == 0 && ab_i64(i64::MAX) == i64::MAX);
+
+    check(&mut f, 81, ua_isize(isize::MIN) == 0x8000_0000_0000_0000usize);
+    check(&mut f, 82, wa_isize(isize::MIN) == isize::MIN);
+    check(&mut f, 83, ua_isize(isize::MIN + 1) == 0x7fff_ffff_ffff_ffffusize);
+    check(&mut f, 84, wa_isize(isize::MIN + 1) == 9223372036854775807);
+    check(&mut f, 85, ua_isize(-1) == 0x0000_0000_0000_0001usize);
+    check(&mut f, 86, wa_isize(-1) == 1);
+    check(&mut f, 87, ua_isize(0) == 0x0000_0000_0000_0000usize);
+    check(&mut f, 88, wa_isize(0) == 0);
+    check(&mut f, 89, ua_isize(1) == 0x0000_0000_0000_0001usize);
+    check(&mut f, 90, wa_isize(1) == 1);
+    check(&mut f, 91, ua_isize(-4660) == 0x0000_0000_0000_1234usize);
+    check(&mut f, 92, wa_isize(-4660) == 4660);
+    check(&mut f, 93, ua_isize(isize::MAX) == 0x7fff_ffff_ffff_ffffusize);
+    check(&mut f, 94, wa_isize(isize::MAX) == 9223372036854775807);
+    check(&mut f, 95, ca_isize(isize::MIN).is_none());
+    check(&mut f, 96, ca_isize(-4660) == Some(4660));
+    check(&mut f, 97, oa_isize(isize::MIN) == (isize::MIN, true));
+    check(&mut f, 98, oa_isize(-7) == (7, false));
+    check(&mut f, 99, ab_isize(isize::MIN + 1) == isize::MAX);
+    check(&mut f, 100, ab_isize(-9) == 9 && ab_isize(0) == 0 && ab_isize(isize::MAX) == isize::MAX);
+
+    std::process::exit(if f == 0 { 210 } else { f });
+}

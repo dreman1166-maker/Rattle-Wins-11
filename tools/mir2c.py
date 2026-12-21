@@ -72,7 +72,7 @@ def ty_info(ty, env):
 BINOPS = {'Add': 'OP_ADD', 'Sub': 'OP_SUB', 'Mul': 'OP_MUL', 'Div': 'OP_DIV', 'Rem': 'OP_REM',
           'BitAnd': 'OP_AND', 'BitOr': 'OP_OR', 'BitXor': 'OP_XOR', 'Shl': 'OP_SHL', 'Shr': 'OP_SHR',
           'Eq': 'OP_EQ', 'Ne': 'OP_NE', 'Lt': 'OP_LT', 'Le': 'OP_LE', 'Gt': 'OP_GT', 'Ge': 'OP_GE',
-          'Min': 'OP_MIN', 'Max': 'OP_MAX'}
+          'Min': 'OP_MIN', 'Max': 'OP_MAX', 'RotateLeft': 'OP_ROTL', 'RotateRight': 'OP_ROTR'}
 # rt_binary's mode argument. Saturating clamps Add/Sub/Mul (upstream int_result); anything else
 # (AnyNan, which upstream refuses on integers) keeps the Strict index it had before.
 MODE_INDEX = {'Strict': 0, 'Wrapping': 1, 'Saturating': 2}
@@ -490,7 +490,8 @@ class Gen:
         if rv[0] == 'Binary':
             op = rv[1]
             name, mode = op[0], (op[1] if len(op) > 1 else 'Strict')
-            if name not in BINOPS or name in ('Min', 'Max') and mode != 'Strict':
+            if (name not in BINOPS or name in ('Min', 'Max') and mode != 'Strict'
+                    or name in ('RotateLeft', 'RotateRight')):  # lane rotates: untested, refused
                 raise Unsupported('vector lane binary op %s(%s)' % (name, mode))
             cls, bits, signed = ty_info(rv[2], gterms)
             if cls not in ('1', '2', '4', '8'):
@@ -769,6 +770,9 @@ class Gen:
                     raise Unsupported('binary op %s(%s)' % (name, mode))
                 if cls not in ('1', '2', '4', '8'):
                     raise Unsupported('binary op %s on %r' % (name, rv[2]))
+            if name in ('RotateLeft', 'RotateRight') and cls not in ('1', '2', '4', '8'):
+                # upstream bitwise(): integers only; the amount may be any integer type
+                raise Unsupported('binary op %s on %r' % (name, rv[2]))
             if name in ('Eq', 'Ne', 'Lt', 'Le', 'Gt', 'Ge'):
                 pass
             a = self.operand_expr_setup(rv[3], ltypes, gterms, ind, 1)
@@ -784,6 +788,12 @@ class Gen:
             elif opname in UNOPS_INT and cls in ('1', '2', '4', '8'):
                 # integers only; float Neg/IsNan/Sqrt and Abs/ToWhole stay refused
                 self.emit('rt_unary_int(&l%d, %s, %d, %d, %s);' % (dst, UNOPS_INT[opname], bits or 64, 1 if signed else 0, a), ind)
+            elif opname == 'Abs' and op[1] == 'Wrapping' and signed and cls in ('1', '2', '4', '8'):
+                # upstream int_unary: Abs is signed-only, int_result(mode, |a|); core reaches it only
+                # as wrapping_abs (Wrapping). Strict/Saturating and unsigned stay refused below.
+                self.emit('rt_unary_int(&l%d, OPU_ABS, %d, 1, %s);' % (dst, bits or 64, a), ind)
+            elif opname == 'Abs':
+                raise Unsupported('unary op Abs(%s) on %r' % (op[1], rv[2]))
             else:
                 raise Unsupported('unary op %s on %r' % (opname, rv[2]))
         elif k in ('Cast', 'TruncatingCast'):

@@ -86,7 +86,7 @@ SHIMS = {
 }
 
 RUNTIME_SYSCALLS = {'report', 'exit_group', 'write',  # implemented on Win32 in rattle_win_rt.h
-                    'openat', 'read', 'close', 'fstat', 'unlinkat', 'newfstatat', 'mkdir', 'rmdir', 'mkdirat', 'getcwd'}
+                    'openat', 'read', 'close', 'fstat', 'unlinkat', 'newfstatat', 'mkdir', 'rmdir', 'mkdirat', 'getcwd', 'getdents64'}
 RT_VAL_BYTES = 128  # must match rattle_win_rt.h: larger aggregates are held by reference
 
 class Gen:

@@ -1,0 +1,198 @@
+// M3 targeted regression: raw getdents64 paging and descriptor state (Linux semantics), beyond
+// std::fs::read_dir's single large buffer (read_dir_entries.rt). Order-independent: no listing order
+// is assumed, d_type is not checked (it may be DT_UNKNOWN on some Linux file systems), "." and ".."
+// may appear or not; each check counts this program's own names e1..e5. Containment first: the
+// working directory must be an absolute path ending in out/tests/m3 (the runner's test directory),
+// or nothing is created. The program makes its own parent directory (mkdirat refuses an existing
+// name, which is then left untouched) and lists only that parent. Every descriptor is closed before
+// cleanup; each file is removed only if this run created it, by its AT_FDCWD-relative name, then
+// the parent; no removal is recursive. No path or name is printed. Cases:
+//   a  getcwd is absolute and ends in out/tests/m3
+//   b  the parent and files e1..e5 (O_CREAT|O_EXCL, empty) are created
+//   c  pagination: with a 32-byte buffer every call gives exactly one record (each is 24 bytes),
+//      the listing ends with 0, and e1..e5 are each seen once, nothing else
+//   d  a 16-byte buffer is EINVAL and does not advance: a full read of the same descriptor then
+//      still gives e1..e5 once each
+//   e  independent descriptors: P reads one record, Q is read in full (e1..e5 once each), then the
+//      rest of P completes e1..e5 once each, nothing given twice
+//   f  close and reuse: a descriptor read to the end gives 0 again, is closed, and a new one on the
+//      parent gives e1..e5 once each from the start; then f, the files and the parent are removed,
+//      so the parent name is ENOENT at the end
+// Each case adds its value on success or a small code on failure. No println!.
+#![dialect(Rust)]
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_RDWR: u32 = 2;
+const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const AT_REMOVEDIR: u32 = 0x200;
+const ENOENT: isize = -2;
+const EINVAL: isize = -22;
+
+fn ends_with(s: &[u8], tail: &[u8]) -> bool {
+    s.len() >= tail.len() && &s[s.len() - tail.len()..] == tail
+}
+
+fn shut(fd: isize) -> bool { fd >= 0 && unsafe { linux::close(fd as u32) } == 0 }
+
+fn missing(path: &[u8], flags: u32) -> bool { linux::openat(AT_FDCWD, path, flags | O_CLOEXEC, 0) == ENOENT }
+
+fn open_parent() -> isize {
+    linux::openat(AT_FDCWD, b"rattle_m3_getdents_page_parent\0", O_DIRECTORY | O_CLOEXEC, 0)
+}
+
+// "rattle_m3_getdents_page_parent/e<k+1>" and its NUL in out; returns the length with the NUL
+fn entry_path(k: usize, out: &mut [u8; 64]) -> usize {
+    let prefix = b"rattle_m3_getdents_page_parent/";
+    let mut i = 0;
+    while i < prefix.len() { out[i] = prefix[i]; i += 1; }
+    out[i] = b'e';
+    out[i + 1] = b'1' + k as u8;
+    out[i + 2] = 0;
+    i + 3
+}
+
+// Counts the linux_dirent64 records in buf[..n] (reclen @16, name @19): slots 0-4 for e1..e5,
+// 5 for "." and "..", 6 for anything else or a malformed record. Returns the number of records.
+fn scan(buf: &[u8], n: usize, seen: &mut [u32; 7]) -> u32 {
+    let mut pos = 0;
+    let mut records = 0;
+    while pos < n {
+        if pos + 22 > n { seen[6] += 1; return records; }
+        let reclen = (buf[pos + 16] as usize) | ((buf[pos + 17] as usize) << 8);
+        if reclen < 22 || pos + reclen > n { seen[6] += 1; return records; }
+        let c0 = buf[pos + 19];
+        let c1 = buf[pos + 20];
+        let c2 = buf[pos + 21];
+        if c0 == b'.' && (c1 == 0 || (c1 == b'.' && c2 == 0)) { seen[5] += 1; }
+        else if c0 == b'e' && c1 >= b'1' && c1 <= b'5' && c2 == 0 { seen[(c1 - b'1') as usize] += 1; }
+        else { seen[6] += 1; }
+        records += 1;
+        pos += reclen;
+    }
+    records
+}
+
+fn all_once(seen: &[u32; 7]) -> bool {
+    seen[0] == 1 && seen[1] == 1 && seen[2] == 1 && seen[3] == 1 && seen[4] == 1 && seen[5] <= 2 && seen[6] == 0
+}
+
+// Reads fd to the end with a 4096-byte buffer, counting into seen; false on an error or no end.
+fn read_all(fd: isize, seen: &mut [u32; 7]) -> bool {
+    if fd < 0 { return false; }
+    let mut big = [0u8; 4096];
+    let mut i = 0;
+    while i < 64 {
+        let r = linux::getdents64(fd as u32, &mut big, 4096);
+        if r == 0 { return true; }
+        if r < 0 { return false; }
+        scan(&big, r as usize, seen);
+        i += 1;
+    }
+    false
+}
+
+fn main() {
+    let mut cwd = [0u8; 4096];
+    let got = linux::getcwd(&mut cwd);
+    if got <= 1 || got as usize > 3900 { std::process::exit(1); }
+    let n = got as usize - 1;                             // bytes before the NUL
+    let path = &cwd[..n];
+    let absolute = path[0] == b'/' || (n >= 3 && path[1] == b':' && (path[2] == b'\\' || path[2] == b'/'));
+    let contained = ends_with(path, b"/out/tests/m3") || ends_with(path, b"\\out\\tests\\m3");
+    if !absolute || !contained { std::process::exit(2); } // not the test directory: create nothing
+    let a = 10;
+
+    let parent = b"rattle_m3_getdents_page_parent\0";
+    if linux::mkdirat(AT_FDCWD, parent, 0o777) != 0 { std::process::exit(3); }   // exists: touch nothing
+    // From here on the parent is ours, and so is everything this run creates inside it.
+    let mut made = [0u8; 5];
+    let mut name = [0u8; 64];
+    let mut setup = true;
+    let mut k = 0;
+    while k < 5 {
+        let len = entry_path(k, &mut name);
+        let fd = linux::openat(AT_FDCWD, &name[..len], O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600);
+        if fd >= 0 { made[k] = 1; }
+        if !shut(fd) { setup = false; }
+        k += 1;
+    }
+    let b = if setup { 20 } else { 4 };
+
+    // c: one record per call with a 32-byte buffer
+    let pa = open_parent();
+    let mut sc = [0u32; 7];
+    let mut small = [0u8; 32];
+    let mut calls = 0;
+    let mut single = true;
+    let mut ended = false;
+    let mut failed = false;
+    let mut i = 0;
+    while pa >= 0 && i < 64 {
+        let r = linux::getdents64(pa as u32, &mut small, 32);
+        if r == 0 { ended = true; break; }
+        if r < 0 { failed = true; break; }
+        calls += 1;
+        if r != 24 || scan(&small, r as usize, &mut sc) != 1 { single = false; }
+        i += 1;
+    }
+    let pa_closed = shut(pa);
+    let c = if ended && !failed && single && calls >= 5 && all_once(&sc) && pa_closed { 30 }
+            else if failed { 5 } else { 6 };
+
+    // d: a buffer too small for one record is EINVAL and leaves the position where it was
+    let pb = open_parent();
+    let mut tiny = [0u8; 16];
+    let too_small = if pb >= 0 { linux::getdents64(pb as u32, &mut tiny, 16) } else { 0 };
+    let mut sd = [0u32; 7];
+    let rest_d = read_all(pb, &mut sd);
+    let pb_closed = shut(pb);
+    let d = if too_small == EINVAL && rest_d && all_once(&sd) && pb_closed { 40 }
+            else if too_small != EINVAL { 7 } else { 8 };
+
+    // e: two descriptors on the same directory keep their own positions
+    let pp = open_parent();
+    let pq = open_parent();
+    let mut sp = [0u32; 7];
+    let mut sq = [0u32; 7];
+    let mut one = [0u8; 32];
+    let first = if pp >= 0 { linux::getdents64(pp as u32, &mut one, 32) } else { -1 };
+    let first_ok = first == 24 && scan(&one, 24, &mut sp) == 1;
+    let q_full = read_all(pq, &mut sq);
+    let p_rest = read_all(pp, &mut sp);
+    let pq_closed = shut(pq);
+    let pp_closed = shut(pp);
+    let e = if first_ok && q_full && all_once(&sq) && p_rest && all_once(&sp) && pq_closed && pp_closed { 50 }
+            else { 9 };
+
+    // f: at the end a descriptor stays at the end; a new descriptor starts again from the beginning
+    let r1 = open_parent();
+    let mut s1 = [0u32; 7];
+    let full1 = read_all(r1, &mut s1);
+    let mut again = [0u8; 4096];
+    let at_end = r1 >= 0 && linux::getdents64(r1 as u32, &mut again, 4096) == 0;
+    let r1_closed = shut(r1);
+    let r2 = open_parent();
+    let mut s2 = [0u32; 7];
+    let full2 = read_all(r2, &mut s2);
+    let r2_closed = shut(r2);
+    let reuse = full1 && all_once(&s1) && at_end && r1_closed && full2 && all_once(&s2) && r2_closed;
+
+    // Cleanup, only for objects this run created; nothing is removed recursively.
+    let mut left = 0;
+    k = 0;
+    while k < 5 {
+        if made[k] == 1 {
+            let len = entry_path(k, &mut name);
+            if linux::unlinkat(AT_FDCWD, &name[..len], 0) != 0 { left += 1; }
+        }
+        k += 1;
+    }
+    let parent_gone = linux::unlinkat(AT_FDCWD, parent, AT_REMOVEDIR) == 0 && missing(parent, O_DIRECTORY);
+    let clean = left == 0 && parent_gone;
+    let f = if reuse && clean { 60 } else if !clean { 12 } else { 11 };
+    std::process::exit(a + b + c + d + e + f);            // 10 + 20 + 30 + 40 + 50 + 60 = 210
+}

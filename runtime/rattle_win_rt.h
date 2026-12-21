@@ -26,6 +26,7 @@ __declspec(dllimport) DWORD __stdcall GetFileAttributesW(const uint16_t* name);
 __declspec(dllimport) DWORD __stdcall GetFileType(HANDLE h);
 __declspec(dllimport) BOOL __stdcall GetFileInformationByHandle(HANDLE h, void* info);
 __declspec(dllimport) DWORD __stdcall GetFinalPathNameByHandleW(HANDLE h, uint16_t* buf, DWORD n, DWORD flags);
+__declspec(dllimport) BOOL __stdcall GetFileInformationByHandleEx(HANDLE h, DWORD cls, void* info, DWORD size);
 __declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned int codepage, DWORD flags, const char* s, int n,
                                                         uint16_t* w, int wn);
 __declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned int codepage, DWORD flags, const uint16_t* w, int wn,
@@ -806,6 +807,8 @@ static void rt_remap_pages(rv_t* d, const rv_t* p, const rv_t* size, const rv_t*
 #define RT_MAX_FDS 256
 #define RT_INVALID_HANDLE ((HANDLE)(intptr_t)-1)
 static HANDLE rt_fds[RT_MAX_FDS];
+/* the number of directory entries getdents64 has given on each fd (rt_sys_getdents64) */
+static uint64_t rt_fd_dirpos[RT_MAX_FDS];
 static uint64_t rt_errno_of(DWORD e) {
     switch (e) {
     case 2: case 3: case 123: case 161: return 2;   /* FILE/PATH_NOT_FOUND, INVALID_NAME, BAD_PATHNAME: ENOENT */
@@ -877,6 +880,7 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     h = CreateFileW(w, access, 7 /* SHARE_READ|WRITE|DELETE */, 0, disposition, attrs, 0);
     if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
     rt_fds[fd] = h;
+    rt_fd_dirpos[fd] = 0;
     rt_scalar(d, fd);
 }
 /* read(fd, buffer, size) -> bytes read, 0 at the end (a broken pipe is an end too) */
@@ -912,6 +916,7 @@ static void rt_sys_close(rv_t* d, const rv_t* fd) {
     if (f >= RT_MAX_FDS || !rt_fds[f]) { rt_fail(d, 9); return; }
     CloseHandle(rt_fds[f]);
     rt_fds[f] = 0;
+    rt_fd_dirpos[f] = 0;
     rt_scalar(d, 0);
 }
 /* fstat(fd, status) -> 0, filling Linux x86-64's 144-byte struct stat: dev @0, ino @8, nlink @16,
@@ -983,6 +988,65 @@ static void rt_sys_newfstatat(rv_t* d, const rv_t* dirfd, const rv_t* path, cons
     if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
     rt_stat_handle(d, h, st);
     CloseHandle(h);
+}
+/* getdents64(fd, buffer, size) -> bytes of Linux struct linux_dirent64 records (ino @0, off @8,
+   reclen @16, type @18, NUL-terminated name @19, each padded to 8 bytes), 0 at the end. Win32 lists
+   a directory handle with GetFileInformationByHandleEx (FILE_ID_BOTH_DIR_INFO: attributes @56, name
+   bytes @60, file id @96, UTF-16 name @104); each call restarts that listing and skips the entries
+   this fd has already given (rt_fd_dirpos), so a record that does not fit is given by the next call.
+   Names become UTF-8; type is DT_DIR 4, DT_REG 8, or DT_UNKNOWN 0 for a reparse point, which std
+   then stats without following. EBADF; ENOTDIR for a fd that is not a directory; EINVAL when not
+   even one record fits; EILSEQ for a name that is not valid UTF-16. */
+static uint64_t rt_dirbuf[8192];                                  /* 64 KiB, 8-aligned */
+static uint8_t rt_dirname[1024];
+static void rt_sys_getdents64(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* size) {
+    uint64_t f = rt_get_bits(fd) & 0xffffffffULL, cap = rt_get_bits(size) & 0xffffffffULL, used = 0, seen = 0;
+    uint8_t* out = (uint8_t*)(uintptr_t)rt_ptr(buf);
+    HANDLE h = rt_fd_handle(f);
+    DWORD info[13], cls = 11;                                     /* FileIdBothDirectoryRestartInfo */
+    if (!h) { rt_fail(d, 9); return; }
+    if (GetFileType(h) != 1 || !GetFileInformationByHandle(h, info) || !(info[0] & 0x10)) { rt_fail(d, 20); return; }
+    for (;;) {
+        uint8_t* r = (uint8_t*)rt_dirbuf;
+        if (!GetFileInformationByHandleEx(h, cls, rt_dirbuf, sizeof rt_dirbuf)) {
+            DWORD e = GetLastError();
+            if (e == 18 /* ERROR_NO_MORE_FILES */) break;
+            rt_fail(d, rt_errno_of(e));
+            return;
+        }
+        cls = 10;                                                 /* FileIdBothDirectoryInfo: go on */
+        for (;;) {
+            uint32_t next, attrs, wbytes;
+            memcpy(&next, r, 4); memcpy(&attrs, r + 56, 4); memcpy(&wbytes, r + 60, 4);
+            if (seen >= rt_fd_dirpos[f]) {
+                int n = WideCharToMultiByte(65001 /* CP_UTF8 */, 0x80 /* WC_ERR_INVALID_CHARS */,
+                                            (const uint16_t*)(r + 104), (int)(wbytes / 2), (char*)rt_dirname,
+                                            (int)sizeof rt_dirname - 1, 0, 0);
+                uint64_t rec;
+                uint16_t reclen;
+                if (n <= 0) { rt_fail(d, 84); return; }           /* EILSEQ */
+                rec = (19 + (uint64_t)n + 1 + 7) & ~7ULL;
+                if (used + rec > cap) {
+                    if (used == 0) { rt_fail(d, 22); return; }    /* EINVAL: the buffer holds none */
+                    rt_scalar(d, used);
+                    return;
+                }
+                memset(out + used, 0, rec);
+                memcpy(out + used, r + 96, 8);
+                rt_put64(out + used + 8, seen + 1);
+                reclen = (uint16_t)rec;
+                memcpy(out + used + 16, &reclen, 2);
+                out[used + 18] = (attrs & 0x400) ? 0 : (attrs & 0x10) ? 4 : 8;
+                memcpy(out + used + 19, rt_dirname, (size_t)n);
+                used += rec;
+                rt_fd_dirpos[f] = seen + 1;
+            }
+            seen++;
+            if (!next) break;
+            r += next;
+        }
+    }
+    rt_scalar(d, used);
 }
 /* unlinkat(dirfd, path, flags, path_size) -> 0. AT_REMOVEDIR (0x200) removes a directory;
    otherwise a directory is EISDIR, as on Linux. A relative path under a real dirfd is resolved as

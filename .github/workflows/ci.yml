@@ -89,3 +89,4 @@ jobs:
             if ($code -ne $c.exit -or $got -ne $c.out) { throw "$($c.src): exit $code, stdout '$got'" }
             Write-Host "$($c.src): exit $code, ok"
           }
+          exit 0

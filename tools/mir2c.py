@@ -108,7 +108,7 @@ SHIMS = {
 
 RUNTIME_SYSCALLS = {'report', 'exit_group', 'write',  # implemented on Win32 in rattle_win_rt.h
                     'openat', 'read', 'close', 'fstat', 'unlinkat', 'newfstatat', 'mkdir', 'rmdir', 'mkdirat', 'getcwd', 'getdents64', 'lseek', 'ftruncate', 'getrandom',
-                    'pread64', 'pwrite64', 'renameat2', 'clock_gettime', 'nanosleep', 'sched_getaffinity'}
+                    'pread64', 'pwrite64', 'renameat2', 'clock_gettime', 'nanosleep', 'sched_getaffinity', 'lstat'}
 # Intrinsics mir2c refuses because nothing can reach them (checked against upstream 3237c149,
 # M4C): the lowering (compiler/lower/src/emitter/calls.rt, operation_named) never emits FunnelShl,
 # FunnelShr or Prefetch; it maps "fence", "offset" and "distance", but only core, alloc, os and std

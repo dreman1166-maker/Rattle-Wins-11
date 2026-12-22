@@ -1,0 +1,7 @@
+// Removes the tree "victim" in the working folder: 0 if that worked, else the OS error (tests/test_security.py).
+fn main() -> u8 {
+    match std::fs::remove_dir_all("victim") {
+        Ok(()) => 0,
+        Err(error) => error.raw_os_error().unwrap_or(255) as u8,
+    }
+}

@@ -1,4 +1,7 @@
 @echo off
-rem rattle.cmd - pass raw compiler steps to the WSL2 rattle binary, e.g. rattle --help
-wsl.exe -d kali-linux --cd "~" -- ~/.rattle/bin/rattle %*
+rem rattle.cmd - the native compiler itself, for one step: rattle --help, rattle tune
+setlocal
+set "EXE=%~dp0rattle.exe"
+if not exist "%EXE%" set "EXE=%~dp0..\out\toolchain\rattle.exe"
+"%EXE%" %*
 exit /b %ERRORLEVEL%

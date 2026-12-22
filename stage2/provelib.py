@@ -9,7 +9,7 @@ usage: provelib.py COMPILER HOME [--threads N] [--logic-only | --no-logic] [--fr
         upstream's sources, specs and proofs of the library's seven crates
 The new files take the place of the ones in HOME, which are removed first. Exit 0 if every step passed."""
 import sys, os, re, ast, shutil, subprocess, time
-import launch
+import launch, prove
 from concurrent.futures import ThreadPoolExecutor
 
 ORDER = ['core', 'os', 'access', 'global', 'alloc', 'heap', 'std']       # each after what it uses
@@ -35,9 +35,10 @@ def antt(root, c, folder):
     return sorted(found)
 
 def main():
-    av, threads, first, logic, crates = sys.argv[1:], '12', 'core', True, True
+    av, threads, first, logic, crates = sys.argv[1:], '', 'core', True, True
     if '--threads' in av:
         i = av.index('--threads'); threads = av[i + 1]; del av[i:i + 2]
+    threads = threads or str(prove.tuned('prove_threads', 12))
     if '--from' in av:
         i = av.index('--from'); first = av[i + 1]; logic = False; del av[i:i + 2]
     if '--no-logic' in av:

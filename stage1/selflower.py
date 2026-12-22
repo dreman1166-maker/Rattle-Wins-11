@@ -14,17 +14,26 @@ from concurrent.futures import ThreadPoolExecutor
 
 LIB = ['core', 'access', 'alloc', 'os', 'heap', 'global', 'std']
 
+def tuned(field, otherwise):
+    """A number from the tuner's plan (tools/winenv.py) for this PC now; a fixed one on Linux."""
+    if os.name != 'nt':
+        return otherwise
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools'))
+    import winenv
+    return getattr(winenv.plan(), field)
+
 def name(c):
     return re.split('[/:]', c)[-1]
 
 def main():
-    av, jobs, only = sys.argv[1:], 8, []
+    av, jobs, only = sys.argv[1:], 0, []
     while '--jobs' in av:
         i = av.index('--jobs'); jobs = int(av[i + 1]); del av[i:i + 2]
     while '--only' in av:
         i = av.index('--only'); only.append(av[i + 1]); del av[i:i + 2]
     if len(av) != 3:
         raise SystemExit(__doc__)
+    jobs = jobs or tuned('lower_jobs', 8)
     compiler, tree, out = (os.path.abspath(a) for a in av)
     os.makedirs(out, exist_ok=True)
     if os.listdir(out) and not only:

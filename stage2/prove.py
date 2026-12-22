@@ -23,6 +23,14 @@ import sys, os, re, subprocess, time, threading, shutil
 import launch
 from concurrent.futures import ThreadPoolExecutor
 
+def tuned(field, otherwise):
+    """A number from the tuner's plan (tools/winenv.py) for this PC now; a fixed one on Linux."""
+    if os.name != 'nt':
+        return otherwise
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools'))
+    import winenv
+    return getattr(winenv.plan(), field)
+
 def under(d, prefix):
     found = []
     for base, _, names in os.walk(d):
@@ -110,7 +118,7 @@ def after(home, name, root, stem, more, threads):
          ('interpret', ['interpret'] + own + out('outcome') + ['../../mir/%s.mir' % c for c in library.split(',')] + [stem + '.mir'])]]
 
 def main():
-    av, jobs, threads, only = sys.argv[1:], 3, 4, []
+    av, jobs, threads, only = sys.argv[1:], 0, 4, []
     while '--jobs' in av:
         i = av.index('--jobs'); jobs = int(av[i + 1]); del av[i:i + 2]
     while '--threads' in av:
@@ -119,6 +127,7 @@ def main():
         i = av.index('--only'); only.append(av[i + 1]); del av[i:i + 2]
     if len(av) != 3:
         raise SystemExit(__doc__)
+    jobs = jobs or tuned('prove_jobs', 3)
     compiler, home, out = (os.path.abspath(a) for a in av)
     cwd = os.path.join(home, 'toolchain', 'root')
     os.makedirs(out, exist_ok=True)

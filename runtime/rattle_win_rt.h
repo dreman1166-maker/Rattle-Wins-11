@@ -37,6 +37,8 @@ __declspec(dllimport) void* __stdcall GetProcAddress(void* module, const char* n
 __declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned int codepage, DWORD flags, const uint16_t* w, int wn,
                                                         char* s, int n, const char* def, int* used);
 __declspec(dllimport) DWORD __stdcall GetCurrentDirectoryW(DWORD n, uint16_t* buf);
+__declspec(dllimport) DWORD __stdcall GetFullPathNameW(const uint16_t* name, DWORD n, uint16_t* buf, uint16_t** last);
+__declspec(dllimport) int __stdcall CompareStringOrdinal(const uint16_t* a, int an, const uint16_t* b, int bn, BOOL ignore_case);
 /* M4C: threads, futexes, process inputs */
 __declspec(dllimport) HANDLE __stdcall CreateThread(void* sa, uint64_t stack, DWORD (__stdcall* fn)(void*), void* arg,
                                                     DWORD flags, DWORD* tid);
@@ -950,6 +952,57 @@ static void rt_ftowhole(rv_t* d, int wide, int rounding, const rv_t* a) {
    emits; without NaN operands the hardware result (the default NaN for inf * 0) is the same in
    every form. */
 static int rt_fma3 = -1;
+/* The same for a CPU older than FMA3, in whole numbers: the C runtime's fmaf() is a unit off for some subnormal
+   operands, and its fma() loses the sign of a product too small for the format. No operand is a NaN. Both the
+   product and c are put with their top bit at bit 126, so all their bits fit; what is shifted out of the smaller
+   one is remembered in bit 0, far below where the result is rounded. */
+static void rt_fnorm(uint64_t* hi, uint64_t* lo, int64_t* e, unsigned long top) {
+    unsigned long i; int n;
+    if (*hi) { _BitScanReverse64(&i, *hi); n = (int)top - 64 - (int)i; } else { _BitScanReverse64(&i, *lo); n = (int)top - (int)i; }
+    *e -= n;
+    if (n >= 64) { *hi = *lo << (n - 64); *lo = 0; }
+    else if (n > 0) { *hi = *hi << n | *lo >> (64 - n); *lo <<= n; }
+    else if (n < 0) { *lo = *lo >> 1 | *hi << 63 | (*lo & 1); *hi >>= 1; }   /* from bit 127 to 126 is the most there is */
+}
+static uint64_t rt_fma_soft(int wide, uint64_t x, uint64_t y, uint64_t z) {
+    uint64_t S = RT_FSIGN(wide), inf = RT_FINF(wide), hidden = 1ULL << RT_FFRAC(wide);
+    uint64_t sp = (x ^ y) & S, sz = z & S, ph, pl, zh = 0, zl, m, rest, half, t;
+    int64_t F = RT_FFRAC(wide), ex, ey, ep, ez, n; int cut;
+    x &= ~S; y &= ~S; z &= ~S;
+    if (x == inf || y == inf) return !x || !y || (z == inf && sp != sz) ? S | RT_FCANON(wide) : sp | inf;
+    if (z == inf) return sz | inf;
+    if (!x || !y) return z ? sz | z : sp & sz;
+    ex = (int64_t)(x >> F); ey = (int64_t)(y >> F); ez = (int64_t)(z >> F);
+    x = ex ? (x & (hidden - 1)) | hidden : x; y = ey ? (y & (hidden - 1)) | hidden : y; zl = ez ? (z & (hidden - 1)) | hidden : z;
+    if (!ex) ex = 1;
+    if (!ey) ey = 1;
+    if (!ez) ez = 1;
+    /* a value is its whole number times 2 to the e */
+    ep = ex + ey - 2 * ((int64_t)RT_FBIAS(wide) + F); ez -= (int64_t)RT_FBIAS(wide) + F;
+    pl = _umul128(x, y, &ph); rt_fnorm(&ph, &pl, &ep, 126);
+    if (z) {
+        rt_fnorm(&zh, &zl, &ez, 126);
+        if (ez > ep || (ez == ep && (zh > ph || (zh == ph && zl > pl)))) {   /* the larger one first */
+            t = ph; ph = zh; zh = t; t = pl; pl = zl; zl = t; t = sp; sp = sz; sz = t; n = ep; ep = ez; ez = n;
+        }
+        n = ep - ez;
+        if (n >= 128) { zh = 0; zl = 1; }
+        else if (n >= 64) { rest = zl | (n > 64 ? zh << (128 - n) : 0); zl = (n > 64 ? zh >> (n - 64) : zh) | (rest != 0); zh = 0; }
+        else if (n) { rest = zl << (64 - n); zl = zl >> n | zh << (64 - n) | (rest != 0); zh >>= n; }
+        if (sp == sz) { pl += zl; ph += zh + (pl < zl); }
+        else { t = pl; pl -= zl; ph -= zh + (t < zl); if (!(ph | pl)) return 0; }
+        rt_fnorm(&ph, &pl, &ep, 126);
+    }
+    /* the top F + 1 bits, or fewer when the result is subnormal; ex is the exponent field */
+    ex = ep + 126 + RT_FBIAS(wide);
+    n = 62 - F + (ex < 1 ? 1 - ex : 0);
+    if (n > 63) return sp;                       /* below half of the smallest */
+    cut = (int)n; half = 1ULL << (cut - 1);
+    m = ph >> cut; rest = ph & ((1ULL << cut) - 1);
+    if (rest > half || (rest == half && (pl || (m & 1)))) m++;
+    m += ex < 1 ? 0 : (uint64_t)(ex - 1) << F;   /* the hidden bit, or a carry, adds the last one */
+    return sp | (ex > 0 && m >= inf ? inf : m);
+}
 static void rt_fma(rv_t* d, int wide, const rv_t* a, const rv_t* b, const rv_t* c) {
     uint64_t x = rt_fbits(a, wide), y = rt_fbits(b, wide), z = rt_fbits(c, wide);
     if (rt_fma3 < 0) {   /* CPUID.1:ECX FMA (bit 12) and OSXSAVE (bit 27), and the OS saves YMM state */
@@ -960,7 +1013,7 @@ static void rt_fma(rv_t* d, int wide, const rv_t* a, const rv_t* b, const rv_t* 
     if (rt_fnan(x, wide)) { rt_fput(d, x | RT_FQUIET(wide), wide); return; }
     if (rt_fnan(y, wide)) { rt_fput(d, y | RT_FQUIET(wide), wide); return; }
     if (rt_fnan(z, wide)) { rt_fput(d, z | RT_FQUIET(wide), wide); return; }
-    if (!rt_fma3) rt_panic("fused multiply-add needs a CPU with FMA3");
+    if (!rt_fma3) { rt_fput(d, rt_fma_soft(wide, x, y, z), wide); return; }
     if (wide) rt_fput(d, rt_f64_bits(_mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(rt_f64_of(x)), _mm_set_sd(rt_f64_of(y)), _mm_set_sd(rt_f64_of(z))))), 1);
     else rt_fput(d, rt_f32_bits(_mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(rt_f32_of(x)), _mm_set_ss(rt_f32_of(y)), _mm_set_ss(rt_f32_of(z))))), 0);
 }
@@ -1469,7 +1522,6 @@ typedef struct {
     uint16_t wpath[32768];   /* rt_path: the UTF-16 form of a path */
     uint16_t wjoin[32768];   /* rt_at_path: dirfd's directory joined with the path */
     uint16_t wcwd[32768];    /* getcwd */
-    uint64_t dirbuf[8192];   /* getdents64: 64 KiB, 8-aligned */
     uint8_t dirname[1024];
 } rt_thread_buffers;
 static __declspec(thread) rt_thread_buffers* rt_tbufs;
@@ -1487,13 +1539,21 @@ static void rt_thread_fini(void) {
 #define rt_wpath (rt_bufs()->wpath)
 #define rt_wjoin (rt_bufs()->wjoin)
 #define rt_wcwd (rt_bufs()->wcwd)
-#define rt_dirbuf (rt_bufs()->dirbuf)
 #define rt_dirname (rt_bufs()->dirname)
 /* 1 for an fd openat opened for writing with O_APPEND: its handle has FILE_APPEND_DATA (atomic
    appends) but not FILE_WRITE_DATA, so ftruncate reopens it for writing (rt_sys_ftruncate) */
 static uint8_t rt_fd_append_w[RT_MAX_FDS];
-/* the number of directory entries getdents64 has given on each fd (rt_sys_getdents64) */
-static uint64_t rt_fd_dirpos[RT_MAX_FDS];
+/* the listing of a directory's fd (rt_sys_getdents64), on the heap from its first use to its close;
+   that, a rewind and the close of an fd go under its rt_fd_pos_lock */
+typedef struct {
+    uint64_t given;          /* entries given so far */
+    uint32_t at;             /* the next record in buf, if there is one */
+    uint8_t started, loaded; /* the handle's listing has begun; buf has records that are not given yet */
+    uint64_t buf[8192];      /* 64 KiB, 8-aligned */
+} rt_listing;
+static rt_listing* rt_fd_dir[RT_MAX_FDS];
+static uint8_t rt_fd_is_dir[RT_MAX_FDS];           /* 1 for a directory's fd (openat) */
+static void* rt_fd_pos_lock[RT_MAX_FDS];
 static uint64_t rt_errno_of(DWORD e) {
     switch (e) {
     case 2: case 3: case 123: case 161: return 2;   /* FILE/PATH_NOT_FOUND, INVALID_NAME, BAD_PATHNAME: ENOENT */
@@ -1501,10 +1561,14 @@ static uint64_t rt_errno_of(DWORD e) {
     case 6: return 9;                               /* INVALID_HANDLE: EBADF */
     case 8: case 14: return 12;                     /* NOT_ENOUGH_MEMORY, OUTOFMEMORY: ENOMEM */
     case 80: case 183: return 17;                   /* FILE_EXISTS, ALREADY_EXISTS: EEXIST */
-    case 112: return 28;                            /* DISK_FULL: ENOSPC */
+    case 17: return 18;                             /* NOT_SAME_DEVICE: EXDEV */
+    case 19: return 30;                             /* WRITE_PROTECT: EROFS */
+    case 39: case 112: return 28;                   /* HANDLE_DISK_FULL, DISK_FULL: ENOSPC */
+    case 109: case 232: return 32;                  /* BROKEN_PIPE, NO_DATA: EPIPE */
     case 145: return 39;                            /* DIR_NOT_EMPTY: ENOTEMPTY */
     case 206: return 36;                            /* FILENAME_EXCED_RANGE: ENAMETOOLONG */
     case 267: return 20;                            /* DIRECTORY (not a directory): ENOTDIR */
+    case 1921: return 40;                           /* CANT_RESOLVE_FILENAME: ELOOP */
     default: return 5;                              /* EIO */
     }
 }
@@ -1539,16 +1603,62 @@ static const uint16_t* rt_path(const rv_t* p, const rv_t* size, uint64_t* err) {
     rt_wpath[w] = 0;
     return rt_wpath;
 }
-/* a dirfd other than AT_FDCWD (-100) only works for absolute paths: Win32 has no openat */
-static int rt_dirfd_ok(const rv_t* dirfd, const uint16_t* path) {
-    int absolute = path[0] == '/' || path[0] == '\\' || (path[0] && path[1] == ':');
-    return (uint32_t)rt_get_bits(dirfd) == (uint32_t)-100 || absolute;
-}
 static const uint16_t* rt_at_path(const rv_t* dirfd, const uint16_t* w, uint64_t* err);  /* below */
-
+#define RT_SLASH(c) ((c) == '/' || (c) == '\\')
+/* rt_errno_of for a call on a path from rt_at_path: where Win32 only says that there is no such path, Linux says
+   ENOTDIR if one of its folders is a file. (The path is in a buffer of the runtime's own, and is as before after it.) */
+static uint64_t rt_path_errno(const uint16_t* path, DWORD e) {
+    uint16_t* w = (uint16_t*)(uintptr_t)path;
+    DWORD i = 0, a;
+    if (e != 3 /* PATH_NOT_FOUND */) return rt_errno_of(e);
+    while (w[i]) i++;
+    while (i-- > 1) {
+        uint16_t c = w[i];
+        if (!RT_SLASH(c) || RT_SLASH(w[i - 1])) continue;
+        w[i] = 0; a = GetFileAttributesW(w); w[i] = c;
+        if (a != 0xFFFFFFFFUL) return a & 0x10 ? 2 : 20;
+    }
+    return 2;
+}
+/* What the last name of a path is, as it was given: 1 for `.`, 2 for `..`, else 0. Such a name can't be removed,
+   renamed or made, and rt_at_path's result no longer tells. */
+static int rt_last_dots(const uint16_t* w) {
+    DWORD n = 0, k;
+    if (!w) return 0;
+    while (w[n]) n++;
+    while (n && RT_SLASH(w[n - 1])) n--;
+    for (k = n; k && !RT_SLASH(w[k - 1]); k--) {}
+    return n - k == 1 && w[k] == '.' ? 1 : n - k == 2 && w[k] == '.' && w[k + 1] == '.' ? 2 : 0;
+}
+/* the errno for such a name: `why`, if the path leads to a folder at all */
+static uint64_t rt_dots_errno(const uint16_t* w, uint64_t why) {
+    return GetFileAttributesW(w) == 0xFFFFFFFFUL ? rt_path_errno(w, GetLastError()) : why;
+}
+static int rt_ends_in_slash(const uint16_t* w) {
+    DWORD n = 0;
+    while (w[n]) n++;
+    return n && RT_SLASH(w[n - 1]);
+}
+/* Whether a handle is of a link itself, not of what it leads to: a reparse point whose tag has the
+   name-surrogate bit (symbolic links, junctions, volume mount points; not OneDrive's placeholders or
+   deduplicated files, which are ordinary files to a program). Only a handle opened with
+   OPEN_REPARSE_POINT can be one. */
+static int rt_is_link(HANDLE h) {
+    DWORD it[2];                                                  /* FILE_ATTRIBUTE_TAG_INFO: attributes, tag */
+    return GetFileInformationByHandleEx(h, 9 /* FileAttributeTagInfo */, it, sizeof it) && (it[0] & 0x400) && (it[1] & 0x20000000UL);
+}
+#define RT_NOFOLLOW 0x02200000UL                                  /* BACKUP_SEMANTICS | OPEN_REPARSE_POINT */
+/* SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION for a path that may name a pipe (\\.\pipe\x,
+   \\host\pipe\x): without it, whoever made the pipe could act as this process's user. */
+static DWORD rt_sqos(const uint16_t* w) {
+    return (w[0] == '\\' || w[0] == '/') && (w[1] == '\\' || w[1] == '/') ? 0x00110000UL : 0;
+}
 /* openat(dirfd, path, flags, mode, path_size) -> fd. Linux flags: access O_RDONLY 0 / O_WRONLY 1 /
    O_RDWR 2, O_CREAT 0o100, O_EXCL 0o200, O_TRUNC 0o1000, O_APPEND 0o2000, O_DIRECTORY 0o200000;
-   O_CLOEXEC and the rest have no Win32 meaning here. Files are shared for read, write and delete,
+   O_NOFOLLOW 0o400000 refuses a link as the last name of the path (ELOOP; ENOTDIR with O_DIRECTORY),
+   and O_CREAT | O_EXCL never creates through one: std::fs::remove_dir_all, and whoever makes a
+   temporary file, count on both. O_TMPFILE is ENOTSUP, its answer on a file system without it.
+   A directory opens for reading only (else EISDIR). O_CLOEXEC and the rest have no Win32 meaning here. Files are shared for read, write and delete,
    so an open file can be unlinked as on Linux. mode (permission bits) has no Win32 counterpart.
    A relative path under a real dirfd is resolved as rt_at_path does (EBADF, ENOTDIR). */
 static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* flags, const rv_t* mode, const rv_t* size) {
@@ -1557,7 +1667,10 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     DWORD access, disposition, attrs = 0x80 /* NORMAL */;
     HANDLE h;
     const uint16_t* w;
+    int nofollow = (f & 0400000) != 0, cut = (f & 01000) && !(f & 0200000), directory = 0;
+    DWORD info[13], e = 0;
     (void)mode;
+    if (f & 020000000) { rt_fail(d, 95); return; }                /* O_TMPFILE: ENOTSUP */
     /* O_CREAT | O_DIRECTORY is EINVAL before any path work (Linux 6.4+ build_open_flags), so
        nothing is created, opened or truncated, whatever the name is or whether it exists. */
     if ((f & 0200100) == 0200100) { rt_fail(d, 22); return; }
@@ -1573,34 +1686,53 @@ static void rt_sys_openat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv
     if ((f & 02000) && acc != 0)                                  /* O_APPEND: FILE_APPEND_DATA | SYNCHRONIZE */
         access = (acc == 2 ? 0x80000000UL : 0) | 0x0004UL | 0x00100000UL;
     if ((f & 0100) && (f & 0200)) disposition = 1;                /* CREATE_NEW */
-    else if ((f & 0100) && (f & 01000)) disposition = 2;          /* CREATE_ALWAYS */
     else if (f & 0100) disposition = 4;                           /* OPEN_ALWAYS */
-    else if (f & 01000) disposition = 5;                          /* TRUNCATE_EXISTING */
     else disposition = 3;                                         /* OPEN_EXISTING */
-    if (f & 0200000) {
-        /* O_DIRECTORY never truncates: Linux checks O_DIRECTORY before O_TRUNC, and a directory
-           has no data. So the open itself is non-destructive (no path check before it to race
-           with); a regular file it reaches is refused below, by its handle, with contents intact. */
-        if (disposition == 5) disposition = 3;                    /* TRUNCATE_EXISTING -> OPEN_EXISTING */
-    }
-    if (f & 0200000) attrs |= 0x02000000UL;                       /* O_DIRECTORY: BACKUP_SEMANTICS */
+    /* O_TRUNC never is a disposition: CREATE_ALWAYS refuses hidden files and changes attributes, and
+       what is opened may turn out to be a link or a directory. The file is cut below, by its handle.
+       O_DIRECTORY never truncates: Linux checks it before O_TRUNC, and a directory has no data. */
+    if ((f & 0200000) || nofollow || (acc == 0 && !(f & 01100))) attrs |= 0x02000000UL;   /* BACKUP_SEMANTICS: directories */
+    if (nofollow || disposition == 1) attrs |= 0x00200000UL;      /* OPEN_REPARSE_POINT: the link itself, if it is one */
+    attrs |= rt_sqos(w);
     h = CreateFileW(w, access, 7 /* SHARE_READ|WRITE|DELETE */, 0, disposition, attrs, 0);
-    if (h == RT_INVALID_HANDLE) { DWORD e = GetLastError(); rt_fd_set(fd, 0); rt_fail(d, rt_errno_of(e)); return; }
-    if ((f & 0200000) && !(f & 0100)) {
-        /* O_DIRECTORY without O_CREAT: BACKUP_SEMANTICS opens files too, but Linux gives ENOTDIR
-           for a path that is not a directory. (O_CREAT | O_DIRECTORY was refused above.) */
-        DWORD info[13];
-        if (!GetFileInformationByHandle(h, info)) {
-            DWORD e = GetLastError();
-            CloseHandle(h);
-            rt_fd_set(fd, 0);
-            rt_fail(d, rt_errno_of(e));
-            return;
+    if (h == RT_INVALID_HANDLE) {
+        DWORD a;
+        e = GetLastError();
+        if (e == 5 && (a = GetFileAttributesW(w)) != 0xFFFFFFFFUL) {
+            if (disposition == 1) e = 80;                         /* CREATE_NEW on a junction: the name is taken */
+            else if ((a & 0x10) && (acc != 0 || !(f & 0200000))) { rt_fd_set(fd, 0); rt_fail(d, 21); return; }   /* EISDIR */
         }
-        if (!(info[0] & 0x10)) { CloseHandle(h); rt_fd_set(fd, 0); rt_fail(d, 20); return; }   /* ENOTDIR */
+        rt_fd_set(fd, 0); rt_fail(d, rt_path_errno(w, e)); return;
     }
+    if (nofollow) {
+        DWORD it[2];
+        if (rt_is_link(h)) { CloseHandle(h); rt_fd_set(fd, 0); rt_fail(d, (f & 0200000) ? 20 : 40); return; }
+        if (GetFileInformationByHandleEx(h, 9, it, sizeof it) && (it[0] & 0x400)) {
+            /* a reparse point that is no link: the same file again, now through its filter */
+            HANDLE again = ReOpenFile(h, access, 7, 0x02000000UL);
+            if (again == RT_INVALID_HANDLE) {
+                e = GetLastError(); CloseHandle(h); rt_fd_set(fd, 0); rt_fail(d, rt_errno_of(e)); return;
+            }
+            CloseHandle(h);
+            h = again;
+        }
+    }
+    if (GetFileType(h) == 1 /* FILE_TYPE_DISK */) {
+        uint64_t none = 0, no = 0;
+        if (!GetFileInformationByHandle(h, info)) no = rt_errno_of(GetLastError());
+        else directory = (info[0] & 0x10) != 0;
+        if (!no && (f & 0200000) && !directory) no = 20;          /* ENOTDIR */
+        if (!no && directory && (acc != 0 || (f & 01100)) && !(f & 0200000)) no = 21;       /* EISDIR */
+        if (!no && directory && (f & 0200000) && acc != 0) no = 21;
+        if (!no && cut && !SetFileInformationByHandle(h, 6 /* FileEndOfFileInfo */, &none, 8)) {
+            HANDLE all = ReOpenFile(h, 0x40000000UL /* GENERIC_WRITE */, 7, 0);   /* one that reads, or appends */
+            if (all == RT_INVALID_HANDLE || !SetFileInformationByHandle(all, 6, &none, 8)) no = rt_errno_of(GetLastError());
+            if (all != RT_INVALID_HANDLE) CloseHandle(all);
+        }
+        if (no) { CloseHandle(h); rt_fd_set(fd, 0); rt_fail(d, no); return; }
+    } else if (f & 0200000) { CloseHandle(h); rt_fd_set(fd, 0); rt_fail(d, 20); return; }
     rt_fd_append_w[fd] = (f & 02000) && acc != 0;
-    rt_fd_dirpos[fd] = 0;
+    rt_fd_is_dir[fd] = (uint8_t)directory;
     rt_fd_set(fd, h);                                             /* published: now an open fd */
     rt_scalar(d, fd);
 }
@@ -1636,8 +1768,10 @@ static void rt_sys_read(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* si
     if (n > 0x7fffffffULL) n = 0x7fffffffULL;
     if (n && !ReadFile(h, (void*)(uintptr_t)rt_ptr(buf), (DWORD)n, &got, 0)) {
         DWORD e = GetLastError();
+        DWORD info[13];
         if (e == 109 /* BROKEN_PIPE */ || e == 38 /* HANDLE_EOF */) got = 0;
-        else { rt_fail(d, rt_errno_of(e)); return; }
+        else if (GetFileType(h) == 1 && GetFileInformationByHandle(h, info) && (info[0] & 0x10)) { rt_fail(d, 21); return; }   /* EISDIR */
+        else { rt_fail(d, e == 5 ? 9 : rt_errno_of(e)); return; }     /* not open for reading: EBADF */
     }
     rt_scalar(d, got);
 }
@@ -1649,21 +1783,36 @@ static void rt_sys_write(rv_t* d, const rv_t* fd, const rv_t* bytes, const rv_t*
     if (!h) { rt_fail(d, 9); return; }
     if (n > 0x7fffffffULL) n = 0x7fffffffULL;
     if (n && !WriteFile(h, (const void*)(uintptr_t)rt_ptr(bytes), (DWORD)n, &done, 0)) {
-        rt_fail(d, rt_errno_of(GetLastError())); return;
+        DWORD e = GetLastError();
+        rt_fail(d, e == 5 ? 9 : rt_errno_of(e)); return;          /* not open for writing: EBADF */
     }
     rt_scalar(d, (uint64_t)done);
 }
 /* lseek(fd, offset, whence) -> the new offset. SEEK_SET 0 / SEEK_CUR 1 / SEEK_END 2 are Win32's
    FILE_BEGIN / FILE_CURRENT / FILE_END. Another whence (SEEK_DATA and SEEK_HOLE included) is
    EINVAL, a pipe or console is ESPIPE, and an offset that would fall below 0 is EINVAL and leaves
-   the offset as it was (ERROR_NEGATIVE_SEEK), as on Linux. */
+   the offset as it was (ERROR_NEGATIVE_SEEK), as on Linux. A directory's offset is the number of entries given:
+   it can be asked for, and set to 0 (the listing starts again) or to what it is; any other is EINVAL. */
 static void rt_sys_lseek(rv_t* d, const rv_t* fd, const rv_t* off, const rv_t* whence) {
-    HANDLE h = rt_fd_handle(rt_get_bits(fd) & 0xffffffffULL);
+    uint64_t f = rt_get_bits(fd) & 0xffffffffULL;
+    HANDLE h = rt_fd_handle(f);
     uint32_t w = (uint32_t)rt_get_bits(whence);
     int64_t pos = 0;
     if (!h) { rt_fail(d, 9); return; }
     if (GetFileType(h) != 1 /* FILE_TYPE_DISK */) { rt_fail(d, 29); return; }
     if (w > 2) { rt_fail(d, 22); return; }
+    if (f < RT_MAX_FDS && rt_fd_is_dir[f]) {
+        uint64_t to = rt_get_bits(off), at;
+        rt_listing* l;
+        AcquireSRWLockExclusive(&rt_fd_pos_lock[f]);
+        l = rt_fd_dir[f];
+        at = l ? l->given : 0;
+        if (w == 0 && to == 0) { at = 0; if (l) { l->given = 0; l->started = l->loaded = 0; } }
+        else if (!(w == 1 && to == 0) && !(w == 0 && to == at)) at = (uint64_t)0 - 22;
+        ReleaseSRWLockExclusive(&rt_fd_pos_lock[f]);
+        rt_scalar(d, at);
+        return;
+    }
     if (!SetFilePointerEx(h, (int64_t)rt_get_bits(off), &pos, w)) {
         DWORD e = GetLastError();
         rt_fail(d, e == 131 /* NEGATIVE_SEEK */ || e == 87 /* INVALID_PARAMETER */ ? 22 : rt_errno_of(e));
@@ -1705,15 +1854,18 @@ static void rt_sys_close(rv_t* d, const rv_t* fd) {
     if ((HANDLE)(uintptr_t)_InterlockedCompareExchange64((__int64 volatile*)&rt_fds[f], (__int64)(intptr_t)RT_FD_BUSY, (__int64)(uintptr_t)h) != h) {
         rt_fail(d, 9); return;
     }
-    rt_fd_append_w[f] = 0;
-    rt_fd_dirpos[f] = 0;
+    rt_fd_append_w[f] = rt_fd_is_dir[f] = 0;
+    AcquireSRWLockExclusive(&rt_fd_pos_lock[f]);
+    if (rt_fd_dir[f]) { HeapFree(GetProcessHeap(), 0, rt_fd_dir[f]); rt_fd_dir[f] = 0; }
+    ReleaseSRWLockExclusive(&rt_fd_pos_lock[f]);
     CloseHandle(h);
     rt_fd_set(f, 0);                                              /* free for the next open */
     rt_scalar(d, 0);
 }
 /* fstat(fd, status) -> 0, filling Linux x86-64's 144-byte struct stat: dev @0, ino @8, nlink @16,
    mode @24, uid @28, gid @32, rdev @40, size @48, blksize @56, blocks @64, then atime, mtime and
-   ctime as (seconds, nanoseconds) pairs @72, @88, @104. A character device or pipe gets only its
+   ctime as (seconds, nanoseconds) pairs @72, @88, @104. A link (rt_is_link) is S_IFLNK: were a junction
+   a directory here, a program that walks a tree would leave it by one. A character device or pipe gets only its
    type in mode. */
 static void rt_put64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
 static void rt_put_time(uint8_t* p, DWORD lo, DWORD hi) {
@@ -1737,6 +1889,7 @@ static void rt_stat_handle(rv_t* d, HANDLE h, uint8_t* st) {
     if (!GetFileInformationByHandle(h, info)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
     size = ((uint64_t)info[8] << 32) | info[9];
     m = (info[0] & 0x10) ? 0040000 | 0755 : 0100000 | ((info[0] & 0x1) ? 0444 : 0644);
+    if ((info[0] & 0x400) && rt_is_link(h)) m = 0120000 | 0777;
     rt_put64(st + 0, info[7]);
     rt_put64(st + 8, ((uint64_t)info[11] << 32) | info[12]);
     rt_put64(st + 16, info[10]);
@@ -1766,9 +1919,13 @@ static void rt_sys_newfstatat(rv_t* d, const rv_t* dirfd, const rv_t* path, cons
     DWORD attrs = 0x02000000UL;                                   /* BACKUP_SEMANTICS: directories too */
     HANDLE h;
     if ((f & 0x1000) && (rt_get_bits(size) == 0 || !s[0])) {
-        h = rt_fd_handle(rt_get_bits(dirfd) & 0xffffffffULL);
+        static const uint16_t here[] = {'.', 0};
+        int cwd = (uint32_t)rt_get_bits(dirfd) == (uint32_t)-100;   /* AT_FDCWD */
+        h = cwd ? CreateFileW(here, 0x80, 7, 0, 3, attrs, 0) : rt_fd_handle(rt_get_bits(dirfd) & 0xffffffffULL);
+        if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
         if (!h) { rt_fail(d, 9); return; }
         rt_stat_handle(d, h, st);
+        if (cwd) CloseHandle(h);
         return;
     }
     w = rt_path(path, size, &err);
@@ -1776,130 +1933,271 @@ static void rt_sys_newfstatat(rv_t* d, const rv_t* dirfd, const rv_t* path, cons
     w = rt_at_path(dirfd, w, &err);
     if (!w) { rt_fail(d, err); return; }
     if (f & 0x100) attrs |= 0x00200000UL;                         /* OPEN_REPARSE_POINT */
+    attrs |= rt_sqos(w);
     h = CreateFileW(w, 0x80 /* FILE_READ_ATTRIBUTES */, 7, 0, 3 /* OPEN_EXISTING */, attrs, 0);
-    if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    if (h == RT_INVALID_HANDLE) { rt_fail(d, rt_path_errno(w, GetLastError())); return; }
     rt_stat_handle(d, h, st);
     CloseHandle(h);
+}
+/* lstat(path, status, path_size) -> 0: newfstatat(AT_FDCWD, path, status, AT_SYMLINK_NOFOLLOW) */
+static void rt_sys_lstat(rv_t* d, const rv_t* path, const rv_t* status, const rv_t* size) {
+    rv_t at, flags;
+    rt_scalar(&at, (uint32_t)-100); rt_scalar(&flags, 0x100);
+    rt_sys_newfstatat(d, &at, path, status, &flags, size);
 }
 /* getdents64(fd, buffer, size) -> bytes of Linux struct linux_dirent64 records (ino @0, off @8,
    reclen @16, type @18, NUL-terminated name @19, each padded to 8 bytes), 0 at the end. Win32 lists
    a directory handle with GetFileInformationByHandleEx (FILE_ID_BOTH_DIR_INFO: attributes @56, name
-   bytes @60, file id @96, UTF-16 name @104); each call restarts that listing and skips the entries
-   this fd has already given (rt_fd_dirpos), so a record that does not fit is given by the next call.
+   bytes @60, file id @96, UTF-16 name @104). The handle's own listing goes on from call to call, and records
+   that did not fit wait in the fd's rt_listing: so entries that are removed or renamed meanwhile hide no
+   others (std::fs::remove_dir_all lists and removes in turn). lseek to 0 starts again.
    Names become UTF-8; type is DT_DIR 4, DT_REG 8, or DT_UNKNOWN 0 for a reparse point, which std
    then stats without following. EBADF; ENOTDIR for a fd that is not a directory; EINVAL when not
-   even one record fits; EILSEQ for a name that is not valid UTF-16. */
+   even one record fits; EILSEQ, once, for a name that is not valid UTF-16. */
+static uint64_t rt_list(rt_listing* l, HANDLE h, uint8_t* out, uint64_t cap) {      /* bytes, or -errno */
+    uint64_t used = 0, rec;
+    for (;;) {
+        uint8_t* q;
+        uint32_t next, attrs, wbytes;
+        uint16_t reclen;
+        int n;
+        if (!l->loaded) {
+            /* FileIdBothDirectoryRestartInfo, then FileIdBothDirectoryInfo */
+            if (!GetFileInformationByHandleEx(h, l->started ? 10 : 11, l->buf, sizeof l->buf)) {
+                DWORD e = GetLastError();
+                if (e == 18 /* NO_MORE_FILES */ || (e == 2 && !l->started)) return used;
+                return used ? used : (uint64_t)0 - rt_errno_of(e);
+            }
+            l->started = l->loaded = 1; l->at = 0;
+        }
+        q = (uint8_t*)l->buf + l->at;
+        memcpy(&next, q, 4); memcpy(&attrs, q + 56, 4); memcpy(&wbytes, q + 60, 4);
+        n = WideCharToMultiByte(65001 /* CP_UTF8 */, 0x80 /* WC_ERR_INVALID_CHARS */, (const uint16_t*)(q + 104), (int)(wbytes / 2),
+                                (char*)rt_dirname, (int)sizeof rt_dirname - 1, 0, 0);
+        rec = n > 0 ? (19 + (uint64_t)n + 1 + 7) & ~7ULL : 0;
+        if (n <= 0 && used) return used;                          /* first what is good, then the error */
+        if (used + rec > cap) return used ? used : (uint64_t)0 - 22;   /* EINVAL: the buffer holds none */
+        if (next) l->at += next; else l->loaded = 0;
+        l->given++;
+        if (n <= 0) return (uint64_t)0 - 84;                      /* EILSEQ */
+        memset(out + used, 0, rec);
+        memcpy(out + used, q + 96, 8);
+        rt_put64(out + used + 8, l->given);
+        reclen = (uint16_t)rec;
+        memcpy(out + used + 16, &reclen, 2);
+        out[used + 18] = (attrs & 0x400) ? 0 : (attrs & 0x10) ? 4 : 8;
+        memcpy(out + used + 19, rt_dirname, (size_t)n);
+        used += rec;
+    }
+}
 static void rt_sys_getdents64(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* size) {
-    uint64_t f = rt_get_bits(fd) & 0xffffffffULL, cap = rt_get_bits(size) & 0xffffffffULL, used = 0, seen = 0;
-    uint8_t* out = (uint8_t*)(uintptr_t)rt_ptr(buf);
+    uint64_t f = rt_get_bits(fd) & 0xffffffffULL, got;
     HANDLE h = rt_fd_handle(f);
-    DWORD info[13], cls = 11;                                     /* FileIdBothDirectoryRestartInfo */
+    DWORD info[13];
     if (!h) { rt_fail(d, 9); return; }
     if (GetFileType(h) != 1 || !GetFileInformationByHandle(h, info) || !(info[0] & 0x10)) { rt_fail(d, 20); return; }
-    for (;;) {
-        uint8_t* r = (uint8_t*)rt_dirbuf;
-        if (!GetFileInformationByHandleEx(h, cls, rt_dirbuf, sizeof rt_dirbuf)) {
-            DWORD e = GetLastError();
-            if (e == 18 /* ERROR_NO_MORE_FILES */) break;
-            rt_fail(d, rt_errno_of(e));
-            return;
+    AcquireSRWLockExclusive(&rt_fd_pos_lock[f]);
+    if (rt_fd_handle(f) != h) got = (uint64_t)0 - 9;              /* closed meanwhile */
+    else {
+        if (!rt_fd_dir[f] && (rt_fd_dir[f] = (rt_listing*)HeapAlloc(GetProcessHeap(), 0, sizeof(rt_listing))) != 0) {
+            rt_fd_dir[f]->given = 0; rt_fd_dir[f]->started = rt_fd_dir[f]->loaded = 0;
         }
-        cls = 10;                                                 /* FileIdBothDirectoryInfo: go on */
-        for (;;) {
-            uint32_t next, attrs, wbytes;
-            memcpy(&next, r, 4); memcpy(&attrs, r + 56, 4); memcpy(&wbytes, r + 60, 4);
-            if (seen >= rt_fd_dirpos[f]) {
-                int n = WideCharToMultiByte(65001 /* CP_UTF8 */, 0x80 /* WC_ERR_INVALID_CHARS */,
-                                            (const uint16_t*)(r + 104), (int)(wbytes / 2), (char*)rt_dirname,
-                                            (int)sizeof rt_dirname - 1, 0, 0);
-                uint64_t rec;
-                uint16_t reclen;
-                if (n <= 0) { rt_fail(d, 84); return; }           /* EILSEQ */
-                rec = (19 + (uint64_t)n + 1 + 7) & ~7ULL;
-                if (used + rec > cap) {
-                    if (used == 0) { rt_fail(d, 22); return; }    /* EINVAL: the buffer holds none */
-                    rt_scalar(d, used);
-                    return;
-                }
-                memset(out + used, 0, rec);
-                memcpy(out + used, r + 96, 8);
-                rt_put64(out + used + 8, seen + 1);
-                reclen = (uint16_t)rec;
-                memcpy(out + used + 16, &reclen, 2);
-                out[used + 18] = (attrs & 0x400) ? 0 : (attrs & 0x10) ? 4 : 8;
-                memcpy(out + used + 19, rt_dirname, (size_t)n);
-                used += rec;
-                rt_fd_dirpos[f] = seen + 1;
-            }
-            seen++;
-            if (!next) break;
-            r += next;
-        }
+        got = rt_fd_dir[f] ? rt_list(rt_fd_dir[f], h, (uint8_t*)(uintptr_t)rt_ptr(buf), rt_get_bits(size) & 0xffffffffULL) : (uint64_t)0 - 12;
     }
-    rt_scalar(d, used);
+    ReleaseSRWLockExclusive(&rt_fd_pos_lock[f]);
+    rt_scalar(d, got);
+}
+/* Removes the file, link or empty directory at a path; 0 or an errno. What it is, is asked of the handle that
+   then removes it, so nothing can take its place in between. As on Linux it goes at once, open or not
+   (POSIX_SEMANTICS), and a read-only file goes too: its folder decides. */
+static uint64_t rt_remove(const uint16_t* w, int directory) {
+    DWORD it[2], how = 0x13 /* DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE */, e = 0;
+    HANDLE h = CreateFileW(w, 0x00010080UL /* DELETE | FILE_READ_ATTRIBUTES */, 7, 0, 3 /* OPEN_EXISTING */, RT_NOFOLLOW | rt_sqos(w), 0);
+    if (h == RT_INVALID_HANDLE) return rt_path_errno(w, GetLastError());
+    if (!GetFileInformationByHandleEx(h, 9, it, sizeof it)) {
+        it[0] = GetFileAttributesW(w);                            /* a file system without tags */
+        if (it[0] == 0xFFFFFFFFUL) { e = GetLastError(); CloseHandle(h); return rt_errno_of(e); }
+    }
+    if (!directory && rt_ends_in_slash(w) && rt_is_link(h)) { CloseHandle(h); return 20; }     /* `link/` is what it leads to */
+    if (directory != ((it[0] & 0x10) && !rt_is_link(h))) { CloseHandle(h); return directory ? 20 : 21; }   /* ENOTDIR, EISDIR */
+    if (!SetFileInformationByHandle(h, 21 /* FileDispositionInfoEx */, &how, 4)) e = GetLastError();
+    CloseHandle(h);
+    if (e == 1 || e == 50 || e == 87)                             /* not NTFS, or an old Windows 10 */
+        e = ((it[0] & 0x10) ? RemoveDirectoryW(w) : DeleteFileW(w)) ? 0 : GetLastError();
+    return e ? rt_errno_of(e) : 0;
 }
 /* unlinkat(dirfd, path, flags, path_size) -> 0. AT_REMOVEDIR (0x200) removes a directory;
-   otherwise a directory is EISDIR, as on Linux. A relative path under a real dirfd is resolved as
-   rt_at_path does (EBADF, ENOTDIR). */
+   otherwise a directory is EISDIR, as on Linux. A link to a directory is no directory there: without
+   AT_REMOVEDIR the link goes, and what it leads to stays; with it, ENOTDIR. A path that ends in `.` or
+   `..` removes nothing. */
 static void rt_sys_unlinkat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* flags, const rv_t* size) {
     uint64_t err = 0;
     const uint16_t* w = rt_path(path, size, &err);
-    DWORD a;
-    if (!w) { rt_fail(d, err); return; }
-    w = rt_at_path(dirfd, w, &err);
-    if (!w) { rt_fail(d, err); return; }
-    if (rt_get_bits(flags) & 0x200) {
-        if (!RemoveDirectoryW(w)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
-        rt_scalar(d, 0);
-        return;
-    }
-    a = GetFileAttributesW(w);
-    if (a != 0xFFFFFFFFUL && (a & 0x10)) { rt_fail(d, 21); return; }   /* EISDIR */
-    if (!DeleteFileW(w)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    int dots = rt_last_dots(w), directory = (rt_get_bits(flags) & 0x200) != 0;
+    if (w) w = rt_at_path(dirfd, w, &err);
+    if (w) err = dots ? rt_dots_errno(w, !directory ? 21 : dots == 1 ? 22 : 39) : rt_remove(w, directory);
+    if (err) { rt_fail(d, err); return; }
     rt_scalar(d, 0);
+}
+/* AT_FDCWD */
+static const uint16_t* rt_cwd_path(const uint16_t* w, uint64_t* err) {
+    rv_t at;
+    if (!w) return 0;
+    rt_scalar(&at, (uint32_t)-100);
+    return rt_at_path(&at, w, err);
 }
 /* mkdir(path, mode, path_size) -> 0. mode (permission bits) has no Win32 counterpart. A missing
    parent is ENOENT and an existing path EEXIST, as on Linux (rt_errno_of). */
 static void rt_sys_mkdir(rv_t* d, const rv_t* path, const rv_t* mode, const rv_t* size) {
     uint64_t err = 0;
     const uint16_t* w = rt_path(path, size, &err);
+    int dots = rt_last_dots(w);
     (void)mode;
+    w = rt_cwd_path(w, &err);
     if (!w) { rt_fail(d, err); return; }
-    if (!CreateDirectoryW(w, 0)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    if (dots) { rt_fail(d, rt_dots_errno(w, 17)); return; }
+    if (!CreateDirectoryW(w, 0)) { rt_fail(d, rt_path_errno(w, GetLastError())); return; }
     rt_scalar(d, 0);
 }
-/* The Win32 path a *at call uses, as Linux resolves it: an absolute path or AT_FDCWD gives the
-   path itself; otherwise the path is relative to dirfd's directory, which must be open (else
-   EBADF 9) and a directory on disk (else ENOTDIR 20, as for a tty). The directory's path comes from
-   GetFinalPathNameByHandleW without its \\?\ prefix (\\?\UNC\ becomes \\), so Win32 still treats
-   '/', '.' and '..' in the joined path as Linux does. 0 with *err set on failure. */
+/* The Win32 path that a call uses for a Linux one, relative to dirfd's directory unless it is absolute or dirfd is
+   AT_FDCWD (-100). That directory must be open (else EBADF) and be one (else ENOTDIR, as for a tty).
+   Win32 reads some things otherwise than Linux, and then this makes a \\?\ path, which Win32 takes as it is:
+     - `link/..` is link's folder to Win32, which only looks at the text. Here each folder before a `..` is
+       opened, and `..` is the parent of where it really is; one that is missing is ENOENT.
+     - `name.` and `name ` lose their end, and so mean another file.
+     - `folder/nul` is a device, as are con, com1 and more on some versions. (A `nul` alone still is.)
+     - more than 247 characters are too many.
+   A `:` but the drive's is EINVAL: Win32 would write to a hidden stream of the file with the name before it. A
+   last `/.` counts as `/`, which asks for a directory; Win32 would drop it.
+   Any other path is given to Win32 as it came. A \\.\ or \\?\ path always is. */
+/* the length of what no `..` leaves: \\?\X:\, or \\?\UNC\server\share\ */
+static DWORD rt_root(const uint16_t* w, DWORD n) {
+    DWORD i, left = 2;
+    if (n < 8 || w[4] != 'U' || w[5] != 'N' || w[6] != 'C' || w[7] != '\\') {
+        for (i = 4; i < n && w[i] != '\\'; i++) {}
+        return i < n ? i + 1 : n;
+    }
+    for (i = 8; i < n; i++) if (w[i] == '\\' && !--left) return i + 1;
+    return n;
+}
+/* rt_wjoin's first n units as an absolute \\?\ path that ends in a backslash; the new length, or 0 */
+static DWORD rt_verbatim(DWORD n) {
+    uint16_t* w = rt_wjoin;
+    DWORD skip, i;
+    static const uint16_t unc[] = {'\\', '\\', '?', '\\', 'U', 'N', 'C', '\\'};
+    if (n + 10 >= 32767) return 0;
+    if (!(n >= 4 && w[0] == '\\' && w[1] == '\\' && (w[2] == '?' || w[2] == '.') && w[3] == '\\')) {
+        int share = n >= 2 && w[0] == '\\' && w[1] == '\\';     /* \\server\share or X:\ */
+        skip = share ? 6 : 4;
+        for (i = n; i-- > 0;) w[i + skip] = w[i];
+        memcpy(w, unc, share ? 16 : 8);
+        n += skip;
+    }
+    if (w[n - 1] != '\\') w[n++] = '\\';
+    w[n] = 0;
+    return n;
+}
+/* whether a name (n units) is, on some version of Windows, a device in every folder */
+static int rt_is_device(const uint16_t* w, DWORD n) {
+    static const char names[] = "con prn aux nul com lpt conin$ conout$ ";
+    const char* p = names;
+    DWORD i, k;
+    for (i = 0; i < n && w[i] != '.' && w[i] != ':'; i++) {}
+    for (n = i; n && w[n - 1] == ' '; n--) {}
+    for (; *p; p += k + 1) {
+        for (k = 0; p[k] != ' '; k++) {}
+        for (i = 0; i < k && i < n && (w[i] < 128 && w[i] >= 'A' && w[i] <= 'Z' ? w[i] + 32 : w[i]) == p[i]; i++) {}
+        if (i < k) continue;
+        if (n == k && !(p[0] == 'c' && p[2] == 'm') && p[0] != 'l') return 1;
+        if (n == k + 1 && k == 3 && ((p[0] == 'c' && p[2] == 'm') || p[0] == 'l')
+            && ((w[3] >= '0' && w[3] <= '9') || w[3] == 0xb9 || w[3] == 0xb2 || w[3] == 0xb3)) return 1;
+    }
+    return 0;
+}
+/* rt_wjoin (n units): the real place of the folder that it leads to, in its stead; the length, or 0 */
+static DWORD rt_real_folder(uint64_t* err) {
+    DWORD info[13], n = 0;
+    HANDLE h = CreateFileW(rt_wjoin, 0x80 /* FILE_READ_ATTRIBUTES */, 7, 0, 3 /* OPEN_EXISTING */, 0x02000000UL, 0);
+    if (h == RT_INVALID_HANDLE) { *err = rt_path_errno(rt_wjoin, GetLastError()); return 0; }
+    if (!GetFileInformationByHandle(h, info)) *err = rt_errno_of(GetLastError());
+    else if (!(info[0] & 0x10)) *err = 20;
+    else if ((n = GetFinalPathNameByHandleW(h, rt_wjoin, 32767, 0)) == 0) *err = rt_errno_of(GetLastError());
+    else if (n >= 32767 || (n = rt_verbatim(n)) == 0) { *err = 36; n = 0; }
+    CloseHandle(h);
+    return n;
+}
 static const uint16_t* rt_at_path(const rv_t* dirfd, const uint16_t* w, uint64_t* err) {
-    HANDLE h;
-    DWORD info[13], n, skip = 0, i, k;
-    if (rt_dirfd_ok(dirfd, w)) return w;
-    h = rt_fd_handle(rt_get_bits(dirfd) & 0xffffffffULL);
-    if (!h) { *err = 9; return 0; }
-    if (GetFileType(h) != 1 /* FILE_TYPE_DISK */ || !GetFileInformationByHandle(h, info) || !(info[0] & 0x10)) {
-        *err = 20; return 0;
+    int absolute = RT_SLASH(w[0]) || (w[0] && w[1] == ':'), rewrite = 0, up = 0, real = 0;
+    DWORD n, i, k, len = 0, info[13];
+    if (RT_SLASH(w[0]) && RT_SLASH(w[1]) && (w[2] == '.' || w[2] == '?') && RT_SLASH(w[3])) return w;
+    for (i = 0; w[i]; i = k) {
+        while (RT_SLASH(w[i])) i++;
+        for (k = i; w[k] && !RT_SLASH(w[k]); k++) {}
+        if (k == i || (k - i == 1 && w[i] == '.')) continue;
+        if (k - i == 2 && w[i] == '.' && w[i + 1] == '.') up = 1;
+        else if (w[k - 1] == '.' || w[k - 1] == ' ' || ((i || w[k]) && rt_is_device(w + i, k - i))) rewrite = 1;
     }
-    n = GetFinalPathNameByHandleW(h, rt_wjoin, 32767, 0 /* NORMALIZED, DOS volume name */);
-    if (n == 0) { *err = rt_errno_of(GetLastError()); return 0; }
-    if (n >= 32767) { *err = 36; return 0; }
-    if (n >= 8 && rt_wjoin[0] == '\\' && rt_wjoin[1] == '\\' && rt_wjoin[2] == '?' && rt_wjoin[3] == '\\') {
-        if (rt_wjoin[4] == 'U' && rt_wjoin[5] == 'N' && rt_wjoin[6] == 'C' && rt_wjoin[7] == '\\') {
-            skip = 6; rt_wjoin[6] = '\\';                     /* \\?\UNC\srv\share -> \\srv\share */
-        } else if (rt_wjoin[5] == ':') {
-            skip = 4;                                         /* \\?\X:\dir -> X:\dir */
+    len = i;
+    for (i = 0; i < len; i++) {
+        if (w[i] == ':' && !(i == 1 && ((w[0] | 32) >= 'a' && (w[0] | 32) <= 'z') && (len == 2 || RT_SLASH(w[2])))) { *err = 22; return 0; }
+    }
+    if (len > 1 && w[len - 1] == '.' && RT_SLASH(w[len - 2])) ((uint16_t*)(uintptr_t)w)[--len] = 0;    /* (w is rt_wpath) */
+    if (absolute || (uint32_t)rt_get_bits(dirfd) == (uint32_t)-100) {
+        static const uint16_t here[] = {'.', 0}, top[] = {'\\', 0};
+        uint16_t drive[4];
+        const uint16_t* from = here;
+        if (!rewrite && !up && len + (absolute ? 0 : GetCurrentDirectoryW(0, 0)) < 240) return w;
+        /* where it starts: its own root, the current drive's, or a current directory */
+        k = 0;
+        if (RT_SLASH(w[0]) && RT_SLASH(w[1])) {                   /* \\server\share */
+            for (i = 2, n = 0; w[i] && !(RT_SLASH(w[i]) && ++n == 2); i++) {}
+            for (k = 0; k < i; k++) rt_wjoin[k] = RT_SLASH(w[k]) ? '\\' : w[k];
+            n = k;
+        } else {
+            if (RT_SLASH(w[0])) from = top;
+            else if (absolute) {
+                drive[0] = w[0]; drive[1] = ':'; drive[2] = RT_SLASH(w[2]) ? '\\' : '.'; drive[3] = 0;
+                from = drive; k = 2;
+            }
+            n = GetFullPathNameW(from, 32767, rt_wjoin, 0);
+            if (n == 0 || n >= 32767) { *err = n ? 36 : rt_errno_of(GetLastError()); return 0; }
         }
-    }
-    for (i = 0; i + skip <= n; i++) rt_wjoin[i] = rt_wjoin[i + skip];
-    n -= skip;
-    if (n && rt_wjoin[n - 1] != '\\') rt_wjoin[n++] = '\\';
-    for (k = 0; w[k]; k++) {
+    } else {
+        HANDLE h = rt_fd_handle(rt_get_bits(dirfd) & 0xffffffffULL);
+        if (!h) { *err = 9; return 0; }
+        if (GetFileType(h) != 1 /* FILE_TYPE_DISK */ || !GetFileInformationByHandle(h, info) || !(info[0] & 0x10)) { *err = 20; return 0; }
+        {   /* FILE_STANDARD_INFO: two sizes, links, DeletePending @20. One that was removed has no names in it */
+            uint64_t it[3];
+            if (GetFileInformationByHandleEx(h, 1, it, sizeof it) && ((uint8_t*)it)[20]) { *err = 2; return 0; }
+        }
+        n = GetFinalPathNameByHandleW(h, rt_wjoin, 32767, 0 /* NORMALIZED, DOS volume name */);
+        if (n == 0) { *err = rt_errno_of(GetLastError()); return 0; }
         if (n >= 32767) { *err = 36; return 0; }
-        rt_wjoin[n++] = w[k];
+        k = 0; real = 1;
     }
-    rt_wjoin[n] = 0;
+    n = rt_verbatim(n);
+    if (!n) { *err = 36; return 0; }
+    for (i = k; w[i]; i = k) {
+        while (RT_SLASH(w[i])) i++;
+        for (k = i; w[k] && !RT_SLASH(w[k]); k++) {}
+        if (k == i || (k - i == 1 && w[i] == '.')) continue;
+        if (k - i == 2 && w[i] == '.' && w[i + 1] == '.') {
+            DWORD root;
+            if (!real && (n = rt_real_folder(err)) == 0) return 0;
+            real = 1;                                             /* and so are the folders above it */
+            root = rt_root(rt_wjoin, n);
+            if (n > root) for (n--; n > root && rt_wjoin[n - 1] != '\\'; n--) {}
+            rt_wjoin[n] = 0;
+            continue;
+        }
+        if (n + (k - i) + 2 >= 32767) { *err = 36; return 0; }
+        memcpy(rt_wjoin + n, w + i, 2 * (size_t)(k - i));
+        n += k - i;
+        rt_wjoin[n++] = '\\'; rt_wjoin[n] = 0;
+        real = 0;
+    }
+    /* the end: a backslash stays after a root, and where one was written, which asks for a directory */
+    if (n > rt_root(rt_wjoin, n) && !RT_SLASH(w[len - 1])) rt_wjoin[--n] = 0;
     return rt_wjoin;
 }
 /* mkdirat(dirfd, path, mode, path_size) -> 0: mkdir, with a relative path resolved under dirfd as
@@ -1907,19 +2205,23 @@ static const uint16_t* rt_at_path(const rv_t* dirfd, const uint16_t* w, uint64_t
 static void rt_sys_mkdirat(rv_t* d, const rv_t* dirfd, const rv_t* path, const rv_t* mode, const rv_t* size) {
     uint64_t err = 0;
     const uint16_t* w = rt_path(path, size, &err);
+    int dots = rt_last_dots(w);
     (void)mode;
     if (!w) { rt_fail(d, err); return; }
     w = rt_at_path(dirfd, w, &err);
     if (!w) { rt_fail(d, err); return; }
-    if (!CreateDirectoryW(w, 0)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    if (dots) { rt_fail(d, rt_dots_errno(w, 17)); return; }
+    if (!CreateDirectoryW(w, 0)) { rt_fail(d, rt_path_errno(w, GetLastError())); return; }
     rt_scalar(d, 0);
 }
 /* rmdir(path, path_size) -> 0: unlinkat(AT_FDCWD, path, AT_REMOVEDIR) without a dirfd */
 static void rt_sys_rmdir(rv_t* d, const rv_t* path, const rv_t* size) {
     uint64_t err = 0;
     const uint16_t* w = rt_path(path, size, &err);
-    if (!w) { rt_fail(d, err); return; }
-    if (!RemoveDirectoryW(w)) { rt_fail(d, rt_errno_of(GetLastError())); return; }
+    int dots = rt_last_dots(w);
+    w = rt_cwd_path(w, &err);
+    if (w) err = dots ? rt_dots_errno(w, dots == 1 ? 22 : 39) : rt_remove(w, 1);
+    if (err) { rt_fail(d, err); return; }
     rt_scalar(d, 0);
 }
 /* getcwd(buffer, size) -> the length including the NUL, or -ERANGE (34) if it does not fit, as on
@@ -1953,7 +2255,6 @@ __declspec(dllimport) void __stdcall GetSystemTimePreciseAsFileTime(uint64_t* t)
 __declspec(dllimport) void __stdcall Sleep(DWORD ms);
 __declspec(dllimport) HANDLE __stdcall GetCurrentProcess(void);
 __declspec(dllimport) BOOL __stdcall GetProcessAffinityMask(HANDLE p, uint64_t* own, uint64_t* all);
-static void* rt_fd_pos_lock[RT_MAX_FDS];
 static void rt_at_offset(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* size, const rv_t* off, int writing) {
     uint64_t f = rt_get_bits(fd) & 0xffffffffULL, n = rt_get_bits(size), o = rt_get_bits(off);
     HANDLE h = rt_fd_handle(f);
@@ -1979,36 +2280,82 @@ static void rt_at_offset(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* s
 static void rt_sys_pread64(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* size, const rv_t* off) { rt_at_offset(d, fd, buf, size, off, 0); }
 static void rt_sys_pwrite64(rv_t* d, const rv_t* fd, const rv_t* bytes, const rv_t* size, const rv_t* off) { rt_at_offset(d, fd, bytes, size, off, 1); }
 /* renameat2(olddirfd, old, newdirfd, new, flags, old_size, new_size) -> 0. An existing file is
-   replaced (MoveFileExW), as is an empty directory by a directory; a file onto a directory is
-   EISDIR, a directory onto a file ENOTDIR. RENAME_NOREPLACE 1 is EEXIST for an existing name;
-   the other flags have no Win32 counterpart and are EINVAL. */
+   replaced, as is an empty directory by a directory, in one step by the file system (FileRenameInfoEx):
+   nothing is removed before the rename is certain. A name onto itself stays, and may change its case.
+   A file onto a directory is EISDIR, a directory onto a file ENOTDIR, a directory into itself EINVAL. A
+   link is renamed itself. `name/` is for a directory only (else ENOTDIR), and `.` and `..` are EBUSY. RENAME_NOREPLACE 1 is EEXIST for an existing name; the other flags have no Win32
+   counterpart and are EINVAL. */
+static uint64_t rt_rename(const uint16_t* from, const uint16_t* w, int keep) {
+    DWORD a[13], b[13], e = 0;
+    int there, folder;
+    uint64_t n = 0, no = 0;
+    uint16_t* full;
+    uint8_t* info;
+    HANDLE t, h = CreateFileW(from, 0x00010080UL /* DELETE | FILE_READ_ATTRIBUTES */, 7, 0, 3 /* OPEN_EXISTING */, RT_NOFOLLOW | rt_sqos(from), 0);
+    if (h == RT_INVALID_HANDLE) return rt_path_errno(from, GetLastError());
+    if (!GetFileInformationByHandle(h, a)) { e = GetLastError(); CloseHandle(h); return rt_errno_of(e); }
+    folder = (a[0] & 0x10) && !rt_is_link(h);
+    t = CreateFileW(w, 0x80, 7, 0, 3, RT_NOFOLLOW | rt_sqos(w), 0);
+    there = t != RT_INVALID_HANDLE;
+    if (!folder && !(there && keep) && (rt_ends_in_slash(from) || rt_ends_in_slash(w))) {
+        if (there) CloseHandle(t);
+        CloseHandle(h);
+        return 20;
+    }
+    if (there) {
+        int onto = GetFileInformationByHandle(t, b) && (b[0] & 0x10) && !rt_is_link(t);
+        CloseHandle(t);
+        if (keep) no = 17;
+        else if (a[7] == b[7] && a[11] == b[11] && a[12] == b[12]) {
+            /* two names of one file: Linux leaves both */
+            if (a[10] > 1 && CompareStringOrdinal(from, -1, w, -1, 1) != 2 /* CSTR_EQUAL */) { CloseHandle(h); return 0; }
+        } else if (onto != folder) no = onto ? 21 : 20;
+    }
+    if (no) { CloseHandle(h); return no; }
+    /* FILE_RENAME_INFO: flags @0, a folder's handle @8, the name's bytes @16, the name @20 */
+    info = (uint8_t*)HeapAlloc(GetProcessHeap(), 8 /* ZERO_MEMORY */, 20 + 2 * 32768);
+    if (!info) { CloseHandle(h); return 12; }
+    full = (uint16_t*)(info + 20);
+    if (RT_SLASH(w[0]) && RT_SLASH(w[1])) { for (; w[n]; n++) full[n] = w[n]; }
+    else n = GetFullPathNameW(w, 32767, full, 0);
+    if (n == 0 || n >= 32767) no = 36;
+    else {
+        DWORD flags = (keep ? 0 : 1 /* REPLACE_IF_EXISTS */) | 2 /* POSIX_SEMANTICS */ | 0x40 /* IGNORE_READONLY_ATTRIBUTE */, bytes = (DWORD)(2 * n);
+        while (n > 3 && full[n - 1] == '\\' && full[n - 2] != ':') { full[--n] = 0; bytes -= 2; }
+        memcpy(info, &flags, 4); memcpy(info + 16, &bytes, 4);
+        if (!SetFileInformationByHandle(h, 22 /* FileRenameInfoEx */, info, 20 + bytes + 2)) e = GetLastError();
+    }
+    CloseHandle(h);
+    if (e == 1 || e == 50 || e == 87) {
+        /* a directory into itself; or not NTFS, or an old Windows 10. An empty directory is not replaced then. */
+        e = MoveFileExW(from, w, keep ? 0 : 1 /* REPLACE_EXISTING */) ? 0 : folder ? 87 : GetLastError();
+        if (e == 87) no = 22;
+    }
+    if (e == 3 && !no) no = rt_path_errno(w, e);
+    HeapFree(GetProcessHeap(), 0, info);
+    return no ? no : e ? rt_errno_of(e) : 0;
+}
 static void rt_sys_renameat2(rv_t* d, const rv_t* olddir, const rv_t* old, const rv_t* newdir, const rv_t* to, const rv_t* flags,
                              const rv_t* old_size, const rv_t* new_size) {
     uint64_t err = 0, n = 0;
     uint32_t f = (uint32_t)rt_get_bits(flags);
     const uint16_t* w;
     uint16_t* from;
-    DWORD a, b;
+    int dots;
     if (f > 1) { rt_fail(d, 22); return; }
     w = rt_path(old, old_size, &err);
+    dots = rt_last_dots(w);
     if (w) w = rt_at_path(olddir, w, &err);
     if (!w) { rt_fail(d, err); return; }
+    if (dots) { rt_fail(d, rt_dots_errno(w, 16)); return; }
     while (w[n]) n++;
     from = (uint16_t*)HeapAlloc(GetProcessHeap(), 0, 2 * (n + 1));   /* the path buffers are used again */
     if (!from) { rt_fail(d, 12); return; }
     memcpy(from, w, 2 * (n + 1));
     w = rt_path(to, new_size, &err);
+    dots = rt_last_dots(w);
     if (w) w = rt_at_path(newdir, w, &err);
-    if (w) {
-        a = GetFileAttributesW(from);
-        if (a == 0xFFFFFFFFUL) err = rt_errno_of(GetLastError());
-        else {
-            b = GetFileAttributesW(w);
-            if (b != 0xFFFFFFFFUL && !f && ((a ^ b) & 0x10)) err = (b & 0x10) ? 21 : 20;
-            else if (b != 0xFFFFFFFFUL && !f && (b & 0x10) && !RemoveDirectoryW(w)) err = rt_errno_of(GetLastError());
-            else if (!MoveFileExW(from, w, f ? 0 : 1 /* REPLACE_EXISTING */)) err = rt_errno_of(GetLastError());
-        }
-    }
+    if (w) err = dots ? rt_dots_errno(w, f ? 17 : 16) : rt_rename(from, w, (int)f);
     HeapFree(GetProcessHeap(), 0, from);
     if (err) { rt_fail(d, err); return; }
     rt_scalar(d, 0);

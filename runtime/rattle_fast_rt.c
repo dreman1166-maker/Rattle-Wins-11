@@ -3,6 +3,7 @@
  * behind the plain-C interface of rattle_fast.h. */
 #define RATTLE_WIN_CRT
 #include "rattle_win_rt.h"
+#include "rattle_isa.h"
 #include <stdint.h>
 
 typedef struct { uint64_t lo, hi; } w16;
@@ -10,6 +11,12 @@ const w16 rt_w0 = {0, 0};
 const uint8_t rt_zero[65536] = {0};
 uint64_t rt_inputs[6];
 uint64_t rt_result;
+uint32_t rt_isa;
+/* The instructions that the program was compiled to use without asking (ISA_ bits; stage1/build.py). This
+   file is always compiled for the x64 baseline, so that it can say so on a CPU that lacks one. */
+#ifndef RATTLE_NEED_ISA
+#define RATTLE_NEED_ISA 0
+#endif
 
 /* ---- the end of the program. A panic, or a hardware fault, prints the stack as offsets into the
    image (the linker's .map and names.txt give their Rattle paths) when RATTLE_WIN_TRACE is set. */
@@ -91,7 +98,7 @@ uint64_t x_sys_renameat2(uint64_t a, uint64_t b, uint64_t c, uint64_t e, uint64_
 }
 S4(pread64) S4(pwrite64) S2(clock_gettime) S2(nanosleep) S3(sched_getaffinity)
 S2(report) S1(exit_group) S3(write) S5(openat) S3(read) S1(close) S2(fstat) S4(unlinkat) S5(newfstatat)
-S3(mkdir) S2(rmdir) S4(mkdirat) S2(getcwd) S3(getdents64) S3(lseek) S2(ftruncate) S3(getrandom)
+S3(mkdir) S2(rmdir) S4(mkdirat) S2(getcwd) S3(getdents64) S3(lseek) S2(ftruncate) S3(getrandom) S3(lstat)
 
 uint64_t x_map(uint64_t size) { return rt_map(size); }
 void x_unmap(uint64_t p, uint64_t size) { rt_unmap(p, size); }
@@ -129,7 +136,20 @@ uint8_t x_spawn(uint64_t entry, uint64_t arg, uint64_t stack) {
     return 1;
 }
 
+#ifdef TUNE_BUILTIN
+int tune_main(int argc, uint16_t** argv);          /* rattle_tune.c, in the compiler only */
+int wmain(int argc, uint16_t** argv) {
+    if (argc > 1 && argv[1][0] == 't' && argv[1][1] == 'u' && argv[1][2] == 'n' && argv[1][3] == 'e' && !argv[1][4])
+        return tune_main(argc - 1, argv + 1);
+#else
 int main(void) {
+#endif
+    rt_isa = rt_isa_probe();
+    rt_fma3 = (rt_isa & ISA_FMA) != 0;
+    if (RATTLE_NEED_ISA & ~rt_isa) {
+        rt_puts("rattle-win: this program was built with --tune=native for a newer CPU; build it with --portable\n");
+        ExitProcess(105);
+    }
     SetUnhandledExceptionFilter(rt_fault);
     rt_guard();
     rt_thread_init();

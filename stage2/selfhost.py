@@ -2,7 +2,7 @@
 """selfhost.py - Stage-2: a native rattle.exe builds the next one, with nothing from Linux but upstream's
 source tree and the library's files.
 
-usage: selfhost.py [--jobs N] COMPILER TREE LOW OUT ANTT.lib
+usage: selfhost.py [--jobs N] [--tune=native | --portable] COMPILER TREE LOW OUT ANTT.lib
   COMPILER  the native rattle.exe to start from
   TREE      as for stage1/selflower.py
   LOW       a new or empty folder beside TREE: COMPILER lowers its own 202 crates into it (stage1/compare.py)
@@ -10,13 +10,18 @@ usage: selfhost.py [--jobs N] COMPILER TREE LOW OUT ANTT.lib
 Then OUT's rattle.exe is a compiler that a compiler on Windows built. Exit 0 if every step ran."""
 import sys, os, re, subprocess, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import winenv
 
 def main():
-    av, jobs = sys.argv[1:], 8
+    av, jobs, tune = sys.argv[1:], 0, 'native'
+    for a in [a for a in av if a.startswith(('--tune=', '--portable'))]:
+        tune = winenv.tune_option(a); av.remove(a)
     if '--jobs' in av:
         i = av.index('--jobs'); jobs = int(av[i + 1]); del av[i:i + 2]
     if len(av) != 5:
         raise SystemExit(__doc__)
+    jobs = jobs or winenv.plan().lower_jobs
     compiler, tree, low, out, lib = (os.path.abspath(a) for a in av)
     t0 = time.time()
     def run(what, words, cwd=ROOT):
@@ -52,7 +57,7 @@ def main():
     at = os.path.join(low, 'order.txt')
     with open(at, 'w', newline='\n') as f:
         f.write('\n'.join(order) + '\n')
-    build = [py, os.path.join('stage1', 'build.py')]
+    build = [py, os.path.join('stage1', 'build.py'), '--tune=' + tune]
     run('build rattle', build + ['--shims', os.path.join('bridge', 'antt-win', 'antt.shims'), '--link', lib, 'rattle',
                                  os.path.join(low, 'rattle.mir'), os.path.join(out, 'rattle'), '@' + at])
     run('build bootstrap', build + ['bootstrap', os.path.join(out, 'bootstrap.mir'), os.path.join(out, 'bootstrap'), '@' + at])

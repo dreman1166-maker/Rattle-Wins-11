@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""package.py - one folder with the whole toolchain, to copy to any x64 PC with Windows 10 or 11: the
+compiler and the auto-tuner (both for the x64 baseline), the runtime, the drivers and the library.
+
+usage: package.py [--proofs] [--compiler EXE] [--home DIR] OUTDIR
+  --compiler EXE  a rattle.exe that stage1/build.py or stage2/selfhost.py made with --portable
+                  (default out/toolchain/rattle.exe)
+  --home DIR      as for stage2/run.py (default out/stage2/home)
+  --proofs        also the library's proofs, 3 GB, for `rattle-run --proved`. stage2/provelib.py has to have
+                  run in HOME with this same compiler: antt trusts no other build's files
+OUTDIR has to be new or empty. The other PC needs CPython 3.9 or later, and MSVC with a Windows SDK (the free
+Visual Studio Build Tools, "Desktop development with C++"); both are found there, nothing is configured.
+Then:      OUTDIR\\bin\\rattle-run --portable --build-only -o app.exe app.rt
+docs/windows-toolchain.md says the rest. Before it ends this looks into every file for the names of this PC,
+its user and its folders, and writes SHA256SUMS."""
+import sys, os, re, hashlib, shutil
+from concurrent.futures import ThreadPoolExecutor
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import winenv
+
+OURS = ['bin/rattle.cmd', 'bin/rattle-run.cmd', 'bin/rattle-run.ps1', 'docs/windows-toolchain.md', 'examples/hello.rt', 'examples/fib.rt',
+        'runtime/rattle_fast.h', 'runtime/rattle_fast_rt.c', 'runtime/rattle_win_rt.h', 'runtime/rattle_isa.h', 'runtime/rattle_tune.c',
+        'stage1/build.py', 'stage2/run.py', 'stage2/launch.py', 'stage2/prove.py',
+        'tools/winenv.py', 'tools/cgen.py', 'tools/mir2c.py', 'tools/mirdump.py', 'tools/bodiesdump.py', 'tools/layout.py', 'tools/concrete.py']
+LIBRARY = ['core', 'access', 'alloc', 'os', 'heap', 'global', 'std']
+BIN = 'toolchain/root/bazel-out/k8-fastbuild/bin'
+
+def copy(a, b):
+    os.makedirs(os.path.dirname(b), exist_ok=True)
+    shutil.copyfile(a, b)
+
+def files_of(top):
+    return sorted(os.path.relpath(os.path.join(b, n), top).replace(os.sep, '/') for b, _, names in os.walk(top) for n in names)
+
+def private():
+    """What must be in no file: this PC's name, its user's, their folder, and this repository's place."""
+    words = {ROOT, os.path.expanduser('~'), os.environ.get('COMPUTERNAME', '')}
+    user = os.environ.get('USERNAME', '')
+    if user:                             # as a folder: one like Admin is part of ordinary words
+        words.add('\\%s\\' % user)
+    words = {w for w in words if len(w) > 3}
+    words |= {w.replace('\\', '/') for w in words} | {w.replace('\\', '\\\\') for w in words}
+    both = {w.lower().encode(c) for w in words for c in ('utf-8', 'utf-16-le')}
+    return re.compile(b'|'.join(sorted(map(re.escape, both))) + rb'|/(?:home|users)/(?!runner/)[a-z0-9._-]+/')
+
+def look(path, word):
+    """(SHA-256, the private words in it)"""
+    h, found, tail = hashlib.sha256(), set(), b''
+    with open(path, 'rb') as f:
+        while True:
+            b = f.read(1 << 24)
+            if not b:
+                return h.hexdigest(), found
+            h.update(b)
+            found |= set(m.group(0) for m in word.finditer(tail + b.lower()))
+            tail = b[-1024:].lower()
+
+def main():
+    av, proofs, compiler, home = sys.argv[1:], False, os.path.join(ROOT, 'out', 'toolchain', 'rattle.exe'), os.path.join(ROOT, 'out', 'stage2', 'home')
+    while av and av[0].startswith('--'):
+        o = av.pop(0)
+        if o == '--proofs': proofs = True
+        elif o == '--compiler' and av: compiler = av.pop(0)
+        elif o == '--home' and av: home = av.pop(0)
+        else: raise SystemExit(__doc__)
+    if len(av) != 1:
+        raise SystemExit(__doc__)
+    out = os.path.abspath(av[0])
+    os.makedirs(out, exist_ok=True)
+    if os.listdir(out):
+        raise SystemExit('package: %s is not empty' % out)
+    flags = os.path.join(os.path.dirname(os.path.abspath(compiler)), 'build.flags')
+    if os.path.exists(flags):
+        with open(flags, encoding='utf-8') as f:
+            if '/arch:' in f.read():
+                raise SystemExit('package: %s was built with --tune=native; build it with --portable' % compiler)
+    at = lambda p: os.path.join(out, *p.split('/'))
+    for p in OURS:
+        copy(os.path.join(ROOT, *p.split('/')), at(p))
+    copy(compiler, at('bin/rattle.exe'))
+    tc = winenv.toolchain()
+    winenv.compile_tuner(tc, at('bin/rattle_tune.dll'), 'dll')
+    winenv.compile_tuner(tc, at('bin/rattle-tune.exe'), 'exe')
+    for c in LIBRARY:                                  # the library's bodies, which cgen.py reads beside itself
+        copy(os.path.join(home, 'lib', c + '.rtb'), at('tools/%s.rtb' % c))
+    for n in ('LICENSE', 'UPSTREAM_COMMIT'):
+        copy(os.path.join(home, n), at(n))
+    if proofs:
+        shutil.copytree(os.path.join(home, 'toolchain'), at('toolchain-home/toolchain'))
+    else:
+        for n in os.listdir(os.path.join(home, 'toolchain', 'steps')):
+            copy(os.path.join(home, 'toolchain', 'steps', n), at('toolchain-home/toolchain/steps/' + n))
+        for c in LIBRARY:
+            for e in ('rti', 'rtc'):
+                p = os.path.join(home, *BIN.split('/'), 'library', c, '%s.%s' % (c, e))
+                if os.path.exists(p):
+                    copy(p, at('toolchain-home/%s/library/%s/%s.%s' % (BIN, c, c, e)))
+    names, word = files_of(out), private()
+    with ThreadPoolExecutor(winenv.plan(1 << 28, out).compile_jobs) as ex:
+        seen = list(ex.map(lambda n: look(at(n), word), names))
+    leaks = [(n, sorted(w)[:3]) for n, (_, w) in zip(names, seen) if w]
+    if leaks:
+        raise SystemExit('package: private names in %d files, such as %s: %s' % (len(leaks), *leaks[0]))
+    with open(at('SHA256SUMS'), 'w', encoding='utf-8', newline='\n') as f:
+        f.writelines('%s  %s\n' % (h, n) for n, (h, _) in zip(names, seen))
+    print('package: %s, %d files, %.0f MB, no private names' % (out, len(names), sum(os.path.getsize(at(n)) for n in names) / 2**20))
+
+if __name__ == '__main__':
+    main()

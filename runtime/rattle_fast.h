@@ -9,6 +9,7 @@
 #include <intrin.h>
 /* generated code: unused labels and locals, truncating conversions, constant conditions,
    code after a noreturn call, reads of locals the MIR leaves uninitialized on some path */
+#pragma fp_contract (off)      /* a * b + c rounds twice, whatever /arch says: only MulAdd is fused */
 #pragma warning(disable: 4101 4102 4189 4244 4245 4267 4310 4333 4390 4505 4552 4553 4554 4700 4701 4702 4703 4715 4716 4717 4723 4724 4756)
 
 typedef struct { uint64_t lo, hi; } w16;
@@ -21,6 +22,7 @@ extern const w16 rt_w0;
 extern const uint8_t rt_zero[65536];
 extern uint64_t rt_inputs[6];
 extern uint64_t rt_result;
+extern uint32_t rt_isa;        /* rattle_isa.h, set before the program starts */
 __declspec(noreturn) void rt_die(const char* what);
 __declspec(noreturn) void rt_exit(uint64_t code);
 void rt_print(uint64_t p, uint64_t n);
@@ -51,6 +53,7 @@ uint64_t x_sys_rmdir(uint64_t, uint64_t);
 uint64_t x_sys_mkdirat(uint64_t, uint64_t, uint64_t, uint64_t);
 uint64_t x_sys_getcwd(uint64_t, uint64_t);
 uint64_t x_sys_getdents64(uint64_t, uint64_t, uint64_t);
+uint64_t x_sys_lstat(uint64_t, uint64_t, uint64_t);
 uint64_t x_sys_lseek(uint64_t, uint64_t, uint64_t);
 uint64_t x_sys_ftruncate(uint64_t, uint64_t);
 uint64_t x_sys_getrandom(uint64_t, uint64_t, uint64_t);
@@ -116,6 +119,17 @@ static __forceinline uint64_t rt_rotr(int bits, uint64_t x, uint32_t n) {
     n &= (uint32_t)bits - 1;
     return bits == 64 ? _rotr64(x, (int)n) : bits == 32 ? _rotr((uint32_t)x, (int)n) : n ? (x >> n) | (x << (bits - n)) : x;
 }
+/* POPCNT is no part of the x64 baseline: a --portable program asks first */
+static __forceinline uint64_t rt_popcount(uint64_t x) {
+#ifndef RATTLE_NATIVE
+    if (!(rt_isa & 2 /* ISA_POPCNT */)) {
+        x -= x >> 1 & 0x5555555555555555ULL;
+        x = (x & 0x3333333333333333ULL) + (x >> 2 & 0x3333333333333333ULL);
+        return ((x + (x >> 4)) & 0x0f0f0f0f0f0f0f0fULL) * 0x0101010101010101ULL >> 56;
+    }
+#endif
+    return __popcnt64(x);
+}
 static __forceinline uint64_t rt_unary(int op, int bits, int sg, uint64_t x) {
     unsigned long i;
     uint64_t r = 0; int k;
@@ -123,7 +137,7 @@ static __forceinline uint64_t rt_unary(int op, int bits, int sg, uint64_t x) {
     case OPU_NEG: if (sg ? x == 1ULL << (bits - 1) : x != 0) rt_die("neg overflow"); return 0 - x;
     case OPU_CLZ: return _BitScanReverse64(&i, x) ? (uint64_t)(bits - 1) - i : (uint64_t)bits;
     case OPU_CTZ: return _BitScanForward64(&i, x) ? i : (uint64_t)bits;
-    case OPU_POPCNT: return __popcnt64(x);
+    case OPU_POPCNT: return rt_popcount(x);
     case OPU_BSWAP: return bits == 8 ? x : _byteswap_uint64(x) >> (64 - bits);
     case OPU_BITREV: for (k = 0; k < bits; k++) r |= ((x >> k) & 1) << (bits - 1 - k); return r;
     default: return (x >> (bits - 1)) & 1 ? 0 - x : x;   /* Abs(Wrapping) */

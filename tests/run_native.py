@@ -13,7 +13,8 @@ import sys, os, json, glob, shutil, string, subprocess, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'stage1'))
-import build as B
+import build                                       # (puts tools/ on the path)
+import winenv
 LIBS = ['core', 'access', 'alloc', 'os', 'std']                   # as in rattle-win.ps1
 M1 = {'hello': (0, 'hello\n'), 'fib': (55, ''), 'arith': (0, '')}
 
@@ -34,9 +35,8 @@ def main():
                 deps = [('rwdep', os.path.join(ROOT, 'tests', s, 'rwdep', 'lib.rt'))] if s == 'multicrate' else []
                 work.append((s, n, p, json.load(f), deps))
     work = [w for w in work if not only or '%s/%s' % w[:2] in only]
-    env = dict(os.environ, INCLUDE=';'.join([B.VC + r'\include'] + [r'%s\Include\%s\%s' % (B.KIT, B.SDK, x) for x in ('ucrt', 'um', 'shared')]),
-               LIB=';'.join([B.VC + r'\lib\x64'] + [r'%s\Lib\%s\%s\x64' % (B.KIT, B.SDK, x) for x in ('ucrt', 'um')]))
-    tool = lambda n: os.path.join(B.VC, 'bin', 'Hostx64', 'x64', n)
+    tc = winenv.toolchain()
+    env, tool = tc.env(), tc.tool
 
     linux_path = lambda p: '/mnt/%s%s' % (p[0].lower(), p[2:].replace(os.sep, '/'))
     top = tempfile.mkdtemp(dir=os.path.join(ROOT, 'out'), prefix='native-')
@@ -45,7 +45,8 @@ def main():
         os.makedirs(os.path.dirname(to), exist_ok=True)
         shutil.copy(p, to)
     drive = next(c + ':' for c in reversed(string.ascii_uppercase) if not os.path.exists(c + ':\\'))
-    subprocess.run(['subst', drive, top], check=True)
+    subst = os.path.join(os.environ['SystemRoot'], 'System32', 'subst.exe')
+    subprocess.run([subst, drive, top], check=True)
 
     def one(w):
         suite, name, source, want, deps = w
@@ -98,7 +99,7 @@ def main():
                 if r[3]:
                     print('FAIL %s/%s: %s' % (r[0], r[1], r[3]), flush=True)
     finally:
-        subprocess.run(['subst', drive, '/d'])
+        subprocess.run([subst, drive, '/d'])
         shutil.rmtree(top, ignore_errors=True)
     bad, same = sum(r[3] is not None for r in res), sum(r[2] == 'same' for r in res)
     print('suite=native pass=%d fail=%d linux-mir-identical=%d secs=%.0f' % (len(res) - bad, bad, same, time.time() - t))

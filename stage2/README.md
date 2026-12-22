@@ -61,5 +61,5 @@ discriminant (`tests/m4/enum_discriminants.rt`), and its compiler chose wrong ju
 * So `--proved` says that the program's theorem was checked, and that theorem is about the Linux executable, which is kept as
   `NAME.verdict`. No theorem covers `tools/cgen.py`, MSVC, the Windows runtime, or `rattle.exe` itself as built here.
 * `programs.py` has compared 2 proved programs with their Linux executables.
-* `rattle-win.ps1`, `tests/run-tests.ps1`, `tests/linux_ref.py` and `bridge/antt-win/build.sh` still need WSL. The Linux
+* `tests/run-tests.ps1`, `tests/linux_ref.py` and `bridge/antt-win/build.sh` still need WSL. The Linux
   references are in `out/`, which is not in the repository.

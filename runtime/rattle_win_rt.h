@@ -2098,8 +2098,13 @@ static void rt_finish(const rv_t* v) { rt_main_result = rt_get_bits(v) & 0xff; }
    exactly one NUL, in pointer order; the pointers are argv[0..argc], NULL, envp[0..envc], NULL,
    one run of words. As upstream's hosted runtime copies them into a fresh mapping, so does this,
    from GetCommandLineW (split by the MSVC C runtime's rules) and GetEnvironmentStringsW (without
-   the "=C:=C:\..." entries), as UTF-8, and then makes the mapping read-only. */
+   the "=C:=C:\..." entries), as UTF-8, and then makes the mapping read-only.
+   A Windows command line has at most 32767 characters, where Linux allows 2 MB, and some steps of
+   the compiler need more. So if RATTLE_WIN_ARGS is set, it names a file of further arguments, which
+   follow those of the command line: UTF-8 without NULs, each argument followed by one line feed.
+   The program does not see that variable. A file that cannot be used ends the program with 104. */
 __declspec(dllimport) BOOL __stdcall VirtualProtect(void* addr, uint64_t size, DWORD protect, DWORD* old);
+__declspec(dllimport) BOOL __stdcall GetFileSizeEx(HANDLE h, int64_t* size);
 static uint64_t rt_input_bounds[6];
 static uint64_t rt_wlen(const uint16_t* s) { uint64_t n = 0; while (s[n]) n++; return n; }
 /* the command line's arguments into out, each NUL-terminated; returns the count. out needs room
@@ -2143,38 +2148,70 @@ static uint64_t rt_split_command_line(const uint16_t* p, uint16_t* out) {
 static uint64_t rt_utf8_len(const uint16_t* w, uint64_t n) {
     return n ? (uint64_t)WideCharToMultiByte(65001, 0, w, (int)n, 0, 0, 0, 0) : 0;
 }
+/* w after "RATTLE_WIN_ARGS=", or 0 if w is another variable */
+static const uint16_t* rt_args_variable(const uint16_t* w) {
+    const char* name = "RATTLE_WIN_ARGS=";
+    for (; *name; name++, w++) if (*w != (uint16_t)*name) return 0;
+    return w;
+}
+/* the bytes of the file of further arguments; *size gets how many */
+static uint8_t* rt_read_args(const uint16_t* path, uint64_t* size) {
+    HANDLE h = CreateFileW(path, 0x80000000u /* GENERIC_READ */, 1 /* SHARE_READ */, 0, 3 /* OPEN_EXISTING */, 0x80, 0);
+    int64_t len = 0;
+    uint64_t i;
+    uint8_t* b = 0;
+    DWORD got = 0;
+    int ok = h != (HANDLE)(intptr_t)-1 && GetFileSizeEx(h, &len) && len < 0x40000000;
+    if (ok) b = (uint8_t*)VirtualAlloc(0, (uint64_t)len + 1, 0x3000, 0x04);
+    ok = ok && b && ReadFile(h, b, (DWORD)len, &got, 0) && got == (DWORD)len && (!len || b[len - 1] == '\n');
+    for (i = 0; ok && i < (uint64_t)len; i++) ok = b[i] != 0;
+    if (!ok) { rt_puts("rattle-win: cannot use the file that RATTLE_WIN_ARGS names\n"); ExitProcess(104); }
+    CloseHandle(h);
+    *size = (uint64_t)len;
+    return b;
+}
 static void rt_build_inputs(void) {
     const uint16_t* cmd = GetCommandLineW();
     uint16_t* env = GetEnvironmentStringsW();
     uint64_t clen = rt_wlen(cmd), argc, envc = 0, bytes = 0, i, n, at, words;
     uint16_t* args = (uint16_t*)VirtualAlloc(0, 4 * (clen + 1) + 8, 0x3000, 0x04);
     const uint16_t* w;
-    uint8_t* block;
+    uint8_t *block, *more = 0;
     uint64_t* ptrs;
+    uint64_t given, size = 0;
     DWORD old;
     if (!args) { rt_puts("rattle-win: out of memory\n"); ExitProcess(104); }
-    argc = rt_split_command_line(cmd, args);
+    argc = given = rt_split_command_line(cmd, args);
     for (i = 0, w = args; i < argc; i++, w += n + 1) { n = rt_wlen(w); bytes += rt_utf8_len(w, n) + 1; }
     for (w = env; w && *w; w += n + 1) {
         n = rt_wlen(w);
-        if (*w != '=') { envc++; bytes += rt_utf8_len(w, n) + 1; }
+        if (rt_args_variable(w)) more = rt_read_args(rt_args_variable(w), &size);
+        else if (*w != '=') { envc++; bytes += rt_utf8_len(w, n) + 1; }
     }
+    for (i = 0; i < size; i++) argc += more[i] == '\n';
+    bytes += size;
     words = argc + 1 + envc + 1;
     block = (uint8_t*)VirtualAlloc(0, rt_up(bytes, 8) + 8 * words, 0x3000, 0x04);
     if (!block) { rt_puts("rattle-win: out of memory\n"); ExitProcess(104); }
     ptrs = (uint64_t*)(block + rt_up(bytes, 8));
     at = 0;
-    for (i = 0, w = args; i < argc; i++, w += n + 1) {
+    for (i = 0, w = args; i < given; i++, w += n + 1) {
         n = rt_wlen(w);
         ptrs[i] = (uint64_t)(uintptr_t)(block + at);
         if (n) at += (uint64_t)WideCharToMultiByte(65001, 0, w, (int)n, (char*)block + at, (int)(bytes - at), 0, 0);
         block[at++] = 0;
     }
+    for (n = 0; i < argc; i++) {
+        ptrs[i] = (uint64_t)(uintptr_t)(block + at);
+        for (; more[n] != '\n'; n++) block[at++] = more[n];
+        block[at++] = 0;
+        n++;
+    }
     ptrs[argc] = 0;
     rt_input_bounds[1] = (uint64_t)(uintptr_t)(block + at);           /* VARIABLES */
     for (i = 0, w = env; w && *w; w += n + 1) {
         n = rt_wlen(w);
-        if (*w == '=') continue;
+        if (*w == '=' || rt_args_variable(w)) continue;
         ptrs[argc + 1 + i++] = (uint64_t)(uintptr_t)(block + at);
         at += (uint64_t)WideCharToMultiByte(65001, 0, w, (int)n, (char*)block + at, (int)(bytes - at), 0, 0);
         block[at++] = 0;
@@ -2187,6 +2224,7 @@ static void rt_build_inputs(void) {
     rt_input_bounds[5] = (uint64_t)(uintptr_t)(ptrs + words);         /* PAST_POINTERS */
     VirtualProtect(block, rt_up(bytes, 8) + 8 * words, 0x02 /* PAGE_READONLY */, &old);
     VirtualFree(args, 0, 0x8000);
+    if (more) VirtualFree(more, 0, 0x8000);
     if (env) FreeEnvironmentStringsW(env);
 }
 

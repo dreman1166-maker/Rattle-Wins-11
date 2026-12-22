@@ -9,8 +9,9 @@ types, per-variant field memory order, alignment):
   * scalars: natural size and alignment; Unit is 0 bytes, align 1
   * struct (one variant, no tag): fields placed in the declared memory order, each at its
     alignment; size rounded up to the largest alignment (and the declared one)
-  * enum (several variants): an unsigned tag holding the variant index, at offset 0, as small
-    as fits the count; each variant's fields placed after it, in memory order; size = largest
+  * enum (several variants, or a `repr` tag): a tag at offset 0. It holds the variant's
+    discriminant, which is its index unless the enum gives others, in the type that `repr` names
+    or else in as few bytes as hold them all (upstream's enum_layout/arrange.rt tag_size); each variant's fields placed after it, in memory order; size = largest
     variant rounded to the alignment. (No niche packing yet: see NOTES at the bottom.)
   * arrays: element size * length, element alignment; MaybeUninit<T> is laid out as T.
 Checked against the Linux reference build by tests/test_layout.py.
@@ -42,11 +43,46 @@ def scalar(ty):
 def up(x, a):
     return (x + a - 1) // a * a
 
+def tag_size(named, discs):
+    """Bytes of a tag: those of the type that `repr` names, or the fewest that hold every discriminant."""
+    lo, hi = min(discs), max(discs)
+    fits = [n for n in (1, 2, 4, 8) if (0 <= lo and hi < 1 << (8 * n) or -(1 << (8 * n - 1)) <= lo and hi < 1 << (8 * n - 1))]
+    if named is None:
+        return fits[0]
+    size = 8 if named.endswith('size') else int(named[1:]) // 8
+    if size not in fits:
+        raise LayoutError('discriminants %d to %d in a tag of type %s' % (lo, hi, named))
+    return size
+
+def tag_runs(tags):
+    """Tag numbers as runs (first variant, its tag, length) of variants whose tags count up by one."""
+    runs = []
+    for i, t in enumerate(tags):
+        if runs and t == runs[-1][1] + runs[-1][2]:
+            runs[-1][2] += 1
+        else:
+            runs.append([i, t, 1])
+    return [tuple(r) for r in runs]
+
+def variant_of_tag(e, L):
+    """C expression for the variant whose tag number is e (an expression without effects)."""
+    runs = tag_runs(L.tags)
+    if runs == [(0, 0, len(L.tags))]:
+        return e
+    if len(runs) > 1:
+        e = '(%s)' % e
+    out = None
+    for i, t, n in reversed(runs):
+        index = '(uint32_t)(%s - %dULL + %d)' % (e, t, i)
+        out = index if out is None else '(%s - %dULL < %dULL ? %s : %s)' % ('(uint64_t)' + e, t, n, index, out)
+    return out
+
 class Layout:
-    def __init__(self, size, align, variants=None, tag=None, elem=None, count=None, kind='scalar'):
+    def __init__(self, size, align, variants=None, tag=None, elem=None, count=None, kind='scalar', tags=None):
         self.size, self.align = size, align
         self.variants = variants or []   # per variant: list of (offset, field Layout, field concrete)
         self.tag = tag                   # (offset, size) or None
+        self.tags = tags                 # with a tag, the number it holds for each variant
         self.elem, self.count = elem, count
         self.kind = kind
     def __repr__(self):
@@ -143,9 +179,14 @@ class Layouts:
         align = max([1, info['align'] or 1] + [F.align for var in fls for F, _ in var])
         tag = None
         start = 0
-        if len(variants) > 1:
-            n = len(variants)
-            tsize = 1 if n <= 0x100 else 2 if n <= 0x10000 else 4
+        tags = None
+        if len(variants) > 1 or variants and info['tag']:
+            given = info['disc']
+            discs = [given[i] if i < len(given) else i for i in range(len(variants))]
+            tsize = tag_size(info['tag'], discs)
+            tags = [d & ((1 << (8 * tsize)) - 1) for d in discs]
+            if len(set(tags)) != len(tags):
+                raise LayoutError('%s gives two variants one tag' % C.short(v))
             tag = (0, tsize)
             start = tsize
             align = max(align, tsize)
@@ -161,7 +202,7 @@ class Layouts:
                 pos += var[fi][0].size
             size = max(size, pos)
             outv.append([(offs[fi], var[fi][0], var[fi][1]) for fi in range(len(var))])
-        return Layout(up(size, align), align, variants=outv, tag=tag, kind='enum' if tag else 'struct')
+        return Layout(up(size, align), align, variants=outv, tag=tag, tags=tags, kind='enum' if tag else 'struct')
 
 def collect_types(decl_iter, declaration):
     """decl_iter yields (id, name, data); returns Named id -> Type declaration."""
@@ -190,5 +231,5 @@ def collect_impls(decl_iter, declaration):
 # NOTES
 # - Niche packing (Option<NonNull<T>> as one word) is not done. Library code that retypes such
 #   values between representations would break; refuse-or-test before relying on it (M2 risk).
-# - Explicit discriminants (info['disc']) only matter for `as` casts of enums; the tag stores
-#   the variant index, which is what VariantOf / VariantAt / Switch use.
+# - VariantOf, VariantAt and Construct speak of variant indices, and memory holds discriminants:
+#   `e as u8` on an enum without fields is a Transmute, which reads the tag itself.

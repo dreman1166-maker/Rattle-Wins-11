@@ -1,6 +1,6 @@
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-appendvec/Cargo.toml antt/crates/antt-appendvec/Cargo.toml
 --- antt/crates/antt-appendvec/Cargo.toml	2026-12-17 13:59:25.000000000 -0500
-+++ antt/crates/antt-appendvec/Cargo.toml	2026-12-21 09:47:05.010580417 -0500
++++ antt/crates/antt-appendvec/Cargo.toml	2026-12-22 01:49:15.095413535 -0500
 @@ -11,5 +11,8 @@
  [dependencies]
  libc.workspace = true
@@ -12,7 +12,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-appendv
  workspace = true
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-appendvec/src/reserve.rs antt/crates/antt-appendvec/src/reserve.rs
 --- antt/crates/antt-appendvec/src/reserve.rs	2026-12-17 13:59:25.000000000 -0500
-+++ antt/crates/antt-appendvec/src/reserve.rs	2026-12-21 09:47:05.037045762 -0500
++++ antt/crates/antt-appendvec/src/reserve.rs	2026-12-22 01:49:15.096060360 -0500
 @@ -11,6 +11,9 @@
  use std::ptr::NonNull;
  use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,9 +23,47 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-appendv
  /// How much of the reservation is made writable at a time: large enough that the system call
  /// is rare (one per 64 MiB written), small enough that commit charge tracks use.
  const CHUNK: usize = 64 << 20;
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-elab/Cargo.toml antt/crates/antt-elab/Cargo.toml
+--- antt/crates/antt-elab/Cargo.toml	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-elab/Cargo.toml	2026-12-22 01:49:15.113873054 -0500
+@@ -44,5 +44,8 @@
+ name = "antt_elab_our_tactics_from_outside"
+ path = "tests/our_tactics_from_outside.rs"
+ 
++[target.'cfg(windows)'.dependencies]
++antt-winlibc = { path = "../antt-winlibc" }
++
+ [lints]
+ workspace = true
+diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-elab/src/artifact.rs antt/crates/antt-elab/src/artifact.rs
+--- antt/crates/antt-elab/src/artifact.rs	2026-12-17 13:59:25.000000000 -0500
++++ antt/crates/antt-elab/src/artifact.rs	2026-12-22 01:49:15.112971102 -0500
+@@ -452,6 +452,14 @@
+ /// a note inside the file ([`build_id_of`]). Read from the file the process was started from:
+ /// `/proc/self/exe` opens that file even after a rebuild has put another at its path. `Err`: why
+ /// there is none to read, and what to do about it.
++#[cfg(windows)]
++fn linker_build_id() -> Result<String, String> {
++    // (Windows: the hash that `link /Brepro` writes into the image, which is mapped already)
++    let id = antt_winlibc::image_build_id().ok_or("its executable was linked without /Brepro, so it has no build id")?;
++    Ok(id.iter().map(|b| format!("{b:02x}")).collect())
++}
++
++#[cfg(not(windows))]
+ fn linker_build_id() -> Result<String, String> {
+     let mut exe = std::fs::File::open("/proc/self/exe").map_err(|e| {
+         format!("it cannot open its own executable to read the build id (/proc/self/exe: {e}). antt finds its executable through /proc, as on Linux: on a system without it there is no cache")
+@@ -465,6 +473,7 @@
+ /// linked without a build id, and for one whose headers do not hold together. It is the note
+ /// named `GNU` of type 3 in a `PT_NOTE` segment. Three reads where the first such segment holds it:
+ /// the file header, the table of program headers, the segment.
++#[cfg_attr(windows, allow(dead_code))] // (an ELF file's; Windows has `image_build_id`)
+ fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String> {
+     use std::io::SeekFrom;
+     let u16_at =
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-elab/src/interface.rs antt/crates/antt-elab/src/interface.rs
 --- antt/crates/antt-elab/src/interface.rs	2026-12-17 13:59:25.000000000 -0500
-+++ antt/crates/antt-elab/src/interface.rs	2026-12-21 09:47:25.114282593 -0500
++++ antt/crates/antt-elab/src/interface.rs	2026-12-22 01:49:15.096322277 -0500
 @@ -17,10 +17,33 @@
  use antt_formats::archive::{AGAIN, places, summed};
  use std::collections::{BTreeMap, BTreeSet};
@@ -62,26 +100,50 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-elab/sr
  pub struct Interface {
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-elab/src/session/below.rs antt/crates/antt-elab/src/session/below.rs
 --- antt/crates/antt-elab/src/session/below.rs	2026-12-17 13:59:25.000000000 -0500
-+++ antt/crates/antt-elab/src/session/below.rs	2026-12-21 09:47:32.014397573 -0500
-@@ -367,8 +367,15 @@
++++ antt/crates/antt-elab/src/session/below.rs	2026-12-22 02:35:08.359176620 -0500
+@@ -329,7 +329,11 @@
+         // (the system may let a process open only a few files, and the check needs some to read with)
+         let mut room = 0..128;
+         let folder = |b: &Below| {
+-            let open = || (room.next()).and_then(|_| std::fs::File::open(b.dir.join(CARRIED)).ok());
++            #[cfg(windows)] // (`File::open` refuses a folder there)
++            let opened = |at: std::path::PathBuf| antt_winlibc::open_folder(&at);
++            #[cfg(not(windows))]
++            let opened = std::fs::File::open::<std::path::PathBuf>;
++            let open = || (room.next()).and_then(|_| opened(b.dir.join(CARRIED)).ok());
+             (b.archive.is_none() && b.is_a_steps()).then(open)
+         };
+         let folders = below.iter().map(folder).collect();
+@@ -367,12 +371,26 @@
      /// Whether each of `folders` is still the one at its path. A step replaces its folder by a rename ([`put_the_parts`]), and a new folder cannot take the inode of one that is held open, so
      /// one that was replaced and made again is seen. `unheld`: the answer for one that could not be held open.
      pub(crate) fn folders_have_stayed(&self, unheld: bool) -> bool {
 +        #[cfg(unix)]
          use std::os::unix::fs::MetadataExt as _;
-+        // (Windows: the creation time of the folder stands for its inode; a folder made again has a new one)
-+        #[cfg(windows)]
-+        use std::os::windows::fs::MetadataExt as _;
 +        #[cfg(unix)]
          let number = |it: std::fs::Metadata| (it.dev(), it.ino());
-+        #[cfg(windows)]
-+        let number = |it: std::fs::Metadata| (0u64, it.creation_time());
          (self.all.iter().zip(&*self.folders)).all(|(b, folder)| {
++            #[cfg(unix)]
              let now = || std::fs::metadata(b.dir.join(CARRIED)).ok().map(number);
++            #[cfg(unix)]
              let stayed =
+                 |open: &std::fs::File| (open.metadata()).is_ok_and(|it| Some(number(it)) == now());
++            // (Windows: the volume's number and the folder's index in it, which it keeps while it is held open)
++            #[cfg(windows)]
++            let now = || {
++                let it = antt_winlibc::open_folder(&b.dir.join(CARRIED)).ok()?;
++                antt_winlibc::identity(&it).ok()
++            };
++            #[cfg(windows)]
++            let stayed = |open: &std::fs::File| {
++                (antt_winlibc::identity(open)).is_ok_and(|it| Some(it) == now())
++            };
+             (folder.iter()).all(|it| it.as_ref().map_or(unheld, stayed))
+         })
+     }
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-meter/src/lib.rs antt/crates/antt-meter/src/lib.rs
 --- antt/crates/antt-meter/src/lib.rs	2026-12-17 13:59:25.000000000 -0500
-+++ antt/crates/antt-meter/src/lib.rs	2026-12-21 09:47:25.122596498 -0500
++++ antt/crates/antt-meter/src/lib.rs	2026-12-22 01:49:15.097630446 -0500
 @@ -150,7 +150,10 @@
  
  /// Reads `file` from its start into `text`, and says how many bytes came.
@@ -96,7 +158,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-meter/s
  fn number(file: &File) -> Option<u64> {
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-process-sys/Cargo.toml antt/crates/antt-process-sys/Cargo.toml
 --- antt/crates/antt-process-sys/Cargo.toml	2026-12-17 13:59:25.000000000 -0500
-+++ antt/crates/antt-process-sys/Cargo.toml	2026-12-21 09:47:05.018682106 -0500
++++ antt/crates/antt-process-sys/Cargo.toml	2026-12-22 01:49:15.098048402 -0500
 @@ -11,5 +11,8 @@
  [dependencies]
  libc.workspace = true
@@ -108,7 +170,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-process
  workspace = true
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-process-sys/src/lib.rs antt/crates/antt-process-sys/src/lib.rs
 --- antt/crates/antt-process-sys/src/lib.rs	2026-12-17 13:59:25.000000000 -0500
-+++ antt/crates/antt-process-sys/src/lib.rs	2026-12-21 09:47:51.704869243 -0500
++++ antt/crates/antt-process-sys/src/lib.rs	2026-12-22 01:49:15.098238241 -0500
 @@ -7,6 +7,9 @@
  #![allow(unsafe_code)]
  #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
@@ -121,7 +183,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-process
  pub fn exit_now(code: u8) -> ! {
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-values/Cargo.toml antt/crates/antt-values/Cargo.toml
 --- antt/crates/antt-values/Cargo.toml	2026-12-17 13:59:25.000000000 -0500
-+++ antt/crates/antt-values/Cargo.toml	2026-12-21 09:47:05.025702729 -0500
++++ antt/crates/antt-values/Cargo.toml	2026-12-22 01:49:15.098436439 -0500
 @@ -25,5 +25,8 @@
  name = "antt_values_places"
  path = "tests/places.rs"
@@ -133,7 +195,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-values/
  workspace = true
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-values/src/raw.rs antt/crates/antt-values/src/raw.rs
 --- antt/crates/antt-values/src/raw.rs	2026-12-17 13:59:25.000000000 -0500
-+++ antt/crates/antt-values/src/raw.rs	2026-12-21 09:47:05.040047156 -0500
++++ antt/crates/antt-values/src/raw.rs	2026-12-22 01:49:15.098634857 -0500
 @@ -14,6 +14,9 @@
  use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
  use std::sync::{Arc, Mutex};
@@ -146,7 +208,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-values/
      let most = [libc::RLIMIT_AS, libc::RLIMIT_DATA].map(|of| {
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-winlibc/Cargo.toml antt/crates/antt-winlibc/Cargo.toml
 --- antt/crates/antt-winlibc/Cargo.toml	1969-12-31 19:00:00.000000000 -0500
-+++ antt/crates/antt-winlibc/Cargo.toml	2026-12-21 09:47:05.003877891 -0500
++++ antt/crates/antt-winlibc/Cargo.toml	2026-12-22 01:49:15.099332381 -0500
 @@ -0,0 +1,11 @@
 +# Windows bridge only: not part of upstream antt.
 +[package]
@@ -161,8 +223,8 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-winlibc
 +workspace = true
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-winlibc/src/lib.rs antt/crates/antt-winlibc/src/lib.rs
 --- antt/crates/antt-winlibc/src/lib.rs	1969-12-31 19:00:00.000000000 -0500
-+++ antt/crates/antt-winlibc/src/lib.rs	2026-12-21 09:47:40.382158286 -0500
-@@ -0,0 +1,301 @@
++++ antt/crates/antt-winlibc/src/lib.rs	2026-12-22 02:35:08.361400481 -0500
+@@ -0,0 +1,379 @@
 +// Windows bridge only: not part of upstream antt.
 +
 +//! The few `libc` calls that antt's crates make, for `x86_64-pc-windows-msvc`, with the names, types and
@@ -265,6 +327,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-winlibc
 +    fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
 +    fn CloseHandle(handle: isize) -> i32;
 +    fn SetLastError(code: u32);
++    fn GetFileInformationByHandle(file: *mut c_void, out: *mut FileInformation) -> i32;
 +}
 +
 +/// The C runtime that Rust's std links on this target.
@@ -436,6 +499,83 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-winlibc
 +    unsafe { crt::_write(fd, buffer, count as u32) as isize }
 +}
 +
++/// The build id of the image that this code is linked into, as the GNU build id is of an ELF file: the hash of the
++/// image's contents that `link /Brepro` writes into its debug directory (`IMAGE_DEBUG_TYPE_REPRO`), cut to the 20
++/// bytes that `--build-id=sha1` gives. It is read from the image as it is mapped, so a file that has since taken its
++/// place on disk is never read. `None`: the image was linked without `/Brepro`.
++pub fn image_build_id() -> Option<[u8; 20]> {
++    const IMAGE_DEBUG_TYPE_REPRO: u32 = 16;
++    const HASH_BYTES: usize = 32;
++    // SAFETY: a zeroed MemoryBasicInformation is valid, and VirtualQuery only writes into it.
++    let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
++    let here = image_build_id as fn() -> Option<[u8; 20]> as *const c_void;
++    // SAFETY: as above.
++    if unsafe { VirtualQuery(here, &mut info, size_of::<MemoryBasicInformation>()) } == 0 {
++        return None;
++    }
++    let base = info.allocation_base as *const u8;
++    // SAFETY: each caller below stays within the image: its headers are mapped at its base, and what they and the
++    // debug directory name by address (never by file offset) is checked against the image's size first.
++    let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(base.add(at), len) };
++    let u16_at = |at: usize| u16::from_le_bytes([bytes(at, 2)[0], bytes(at, 2)[1]]);
++    let u32_at = |at: usize| {
++        let b = bytes(at, 4);
++        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
++    };
++    let pe = u32_at(60) as usize;
++    let optional = pe + 24;
++    // (0x20b: a 64-bit image; at least 7 data directories, of which the debug directory is number 6)
++    if bytes(0, 2) != b"MZ" || bytes(pe, 4) != b"PE\0\0" || u16_at(optional) != 0x20b || u32_at(optional + 108) < 7 {
++        return None;
++    }
++    let image = u32_at(optional + 56) as usize;
++    let inside = |at: usize, len: usize| at != 0 && at.checked_add(len).is_some_and(|end| end <= image);
++    let (table, size) = (u32_at(optional + 160) as usize, u32_at(optional + 164) as usize);
++    if !inside(table, size) {
++        return None;
++    }
++    for entry in (0..size / 28).map(|it| table + 28 * it) {
++        let (kind, len, at) = (u32_at(entry + 12), u32_at(entry + 16) as usize, u32_at(entry + 20) as usize);
++        // the hash's length, then the hash
++        if kind == IMAGE_DEBUG_TYPE_REPRO && len >= 4 + HASH_BYTES && inside(at, len) && u32_at(at) as usize == HASH_BYTES {
++            return bytes(at + 4, 20).try_into().ok();
++        }
++    }
++    None
++}
++
++/// BY_HANDLE_FILE_INFORMATION
++#[repr(C)]
++struct FileInformation {
++    attributes: u32,
++    times: [u32; 6],
++    volume: u32,
++    size: [u32; 2],
++    links: u32,
++    index: [u32; 2],
++}
++
++/// Holds a folder open, which `File::open` refuses: `CreateFileW` wants FILE_FLAG_BACKUP_SEMANTICS for one. Others may
++/// still rename or remove it, as on Linux.
++pub fn open_folder(at: &std::path::Path) -> std::io::Result<std::fs::File> {
++    use std::os::windows::fs::OpenOptionsExt as _;
++    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
++    std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(at)
++}
++
++/// What tells an open file or folder from all others, as `st_dev` and `st_ino` do: its volume's serial number, and its
++/// index there. No other gets that index while this one is held open.
++pub fn identity(file: &std::fs::File) -> std::io::Result<(u32, u64)> {
++    use std::os::windows::io::AsRawHandle as _;
++    // SAFETY: a zeroed FileInformation is valid, the handle is open for as long as `file` is borrowed, and the call only
++    // writes into `it`.
++    let mut it: FileInformation = unsafe { std::mem::zeroed() };
++    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut it) } == 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    Ok((it.volume, u64::from(it.index[0]) << 32 | u64::from(it.index[1])))
++}
++
 +/// There are no process groups.
 +pub unsafe fn tcgetpgrp(_fd: c_int) -> pid_t {
 +    -1
@@ -466,7 +606,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/crates/antt-winlibc
 +}
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/kernels/judge/Cargo.toml antt/kernels/judge/Cargo.toml
 --- antt/kernels/judge/Cargo.toml	2026-12-17 13:59:25.000000000 -0500
-+++ antt/kernels/judge/Cargo.toml	2026-12-21 09:47:05.031130723 -0500
++++ antt/kernels/judge/Cargo.toml	2026-12-22 01:49:15.100788600 -0500
 @@ -34,5 +34,8 @@
  name = "antt_judge_sessions"
  path = "tests/sessions.rs"
@@ -478,7 +618,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/kernels/judge/Cargo
  workspace = true
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/kernels/judge/src/raw.rs antt/kernels/judge/src/raw.rs
 --- antt/kernels/judge/src/raw.rs	2026-12-17 13:59:25.000000000 -0500
-+++ antt/kernels/judge/src/raw.rs	2026-12-21 09:47:05.042513694 -0500
++++ antt/kernels/judge/src/raw.rs	2026-12-22 01:49:15.100950149 -0500
 @@ -13,6 +13,9 @@
  use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
  use std::sync::{Arc, Mutex};
@@ -491,7 +631,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs antt/kernels/judge/src/r
  
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/bootstrap/image-win/Cargo.toml rattle/bootstrap/image-win/Cargo.toml
 --- rattle/bootstrap/image-win/Cargo.toml	1969-12-31 19:00:00.000000000 -0500
-+++ rattle/bootstrap/image-win/Cargo.toml	2026-12-21 10:27:15.420749598 -0500
++++ rattle/bootstrap/image-win/Cargo.toml	2026-12-22 01:49:15.102082485 -0500
 @@ -0,0 +1,28 @@
 +# antt and the facade over it as one static library for x86_64-pc-windows-msvc.
 +# The Windows counterpart of ../image: it has the same `#[no_mangle] extern "C"` shims (antt.shims, from
@@ -523,7 +663,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/bootstrap/image-w
 +package.antt-appendvec.debug-assertions = true
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/bootstrap/image-win/lib.rs rattle/bootstrap/image-win/lib.rs
 --- rattle/bootstrap/image-win/lib.rs	1969-12-31 19:00:00.000000000 -0500
-+++ rattle/bootstrap/image-win/lib.rs	2026-12-21 09:42:50.863521251 -0500
++++ rattle/bootstrap/image-win/lib.rs	2026-12-22 01:49:15.102964710 -0500
 @@ -0,0 +1,5 @@
 +//! The shims that the compiler's C calls, over antt, as a static library for Windows.
 +//! `antt.shims` is what `rattle shims` writes for the `antt` crate of the compiler.
@@ -532,7 +672,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/bootstrap/image-w
 +mod shims;
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/compiler/antt-facade/Cargo.toml rattle/compiler/antt-facade/Cargo.toml
 --- rattle/compiler/antt-facade/Cargo.toml	1969-12-31 19:00:00.000000000 -0500
-+++ rattle/compiler/antt-facade/Cargo.toml	2026-12-21 09:42:50.855970897 -0500
++++ rattle/compiler/antt-facade/Cargo.toml	2026-12-22 01:49:15.103078929 -0500
 @@ -0,0 +1,16 @@
 +# Windows bridge only: upstream builds this crate with Bazel, and with the image's Cargo.toml.
 +[package]
@@ -552,7 +692,7 @@ diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/compiler/antt-fac
 +antt-text = { path = "../../../antt/crates/antt-text" }
 diff -ruN -x Cargo.lock -x antt.shims -x smoke-linux.rs rattle/compiler/antt-facade/src/interface.rs rattle/compiler/antt-facade/src/interface.rs
 --- rattle/compiler/antt-facade/src/interface.rs	2026-12-17 13:59:25.000000000 -0500
-+++ rattle/compiler/antt-facade/src/interface.rs	2026-12-21 10:00:19.679472830 -0500
++++ rattle/compiler/antt-facade/src/interface.rs	2026-12-22 01:49:15.104562166 -0500
 @@ -20,6 +20,7 @@
  use std::io;
  use std::io::Read;

@@ -31,6 +31,7 @@ CT = {'b': 'uint8_t', '1': 'uint8_t', '2': 'uint16_t', '4': 'uint32_t', 'f': 'ui
       '8': 'uint64_t', 'd': 'uint64_t', 'p': 'uint64_t', 'X': 'w16'}
 SZ = {'b': 1, '1': 1, '2': 2, '4': 4, 'f': 4, '8': 8, 'd': 8, 'p': 8, 'X': 16, 'u': 0}
 ST = {'1': 'int8_t', '2': 'int16_t', '4': 'int32_t', '8': 'int64_t'}
+TAG_CT = {1: 'uint8_t', 2: 'uint16_t', 4: 'uint32_t', 8: 'uint64_t'}
 M64 = (1 << 64) - 1
 UNIT_BYTES = 700_000          # C text per translation unit
 SMALL = 700                   # bytes of C text up to which a function is copied into its users' units
@@ -669,10 +670,10 @@ class Fast(G.Gen):
                 self.set(dst, self.at(v[0], off, F, T[dst], ind), ctx, ind)
         elif k == 'VariantOf':
             v, L = self.val(rv[1], ctx, ind), self.layout(self.local_type(rv[1], ctx), env)
-            self.scalar(dst, '*(%s*)(%s.b + %d)' % ({1: 'uint8_t', 2: 'uint16_t', 4: 'uint32_t'}[L.tag[1]], v[0], L.tag[0]) if L.tag else '0', ctx, ind)
+            self.scalar(dst, LAY.variant_of_tag('*(%s*)(%s.b + %d)' % (TAG_CT[L.tag[1]], v[0], L.tag[0]), L) if L.tag else '0', ctx, ind)
         elif k == 'VariantAt':
             a, L = self.addr(rv[1], ctx, ind)
-            self.scalar(dst, '*(%s*)(uintptr_t)(%s + %d)' % ({1: 'uint8_t', 2: 'uint16_t', 4: 'uint32_t'}[L.tag[1]], a, L.tag[0]) if L.tag else '0', ctx, ind)
+            self.scalar(dst, LAY.variant_of_tag('*(%s*)(uintptr_t)(%s + %d)' % (TAG_CT[L.tag[1]], a, L.tag[0]), L) if L.tag else '0', ctx, ind)
         elif k == 'AddressOf':
             self.scalar(dst, self.addr(rv[1], ctx, ind)[0], ctx, ind)
         elif k == 'Load':
@@ -714,7 +715,7 @@ class Fast(G.Gen):
         if t[0] != 'A':
             raise Unsupported('construct into a scalar')
         if L.tag:
-            out.append('*(%s*)(%s.b + %d) = %d;' % ({1: 'uint8_t', 2: 'uint16_t', 4: 'uint32_t'}[L.tag[1]], d, L.tag[0], var))
+            out.append('*(%s*)(%s.b + %d) = %d%s;' % (TAG_CT[L.tag[1]], d, L.tag[0], L.tags[var], 'ULL' if L.tag[1] == 8 else ''))
         for i in range(0, len(out), 4):
             self.emit(' '.join(out[i:i + 4]), ind)
 
@@ -1092,7 +1093,8 @@ class Fast(G.Gen):
             protos[sym] = '%s %s(%s)' % (r, sym, ', '.join(ps) or 'void')
         ref = re.compile(r'\b(?:fn_[0-9a-f]+_\d+|d[ds]_\d+|st_[0-9a-f]+|tl_[0-9a-f]+|tb_\d+|rattle_shim_\w+)\b')
         big = re.compile(r'\bB(\d+)\b')
-        refs = {c: set(ref.findall(t)) - {c} for c, t in self.text.items()}
+        # (sorted: a set of strings has another order in each run, and the units would too)
+        refs = {c: sorted(set(ref.findall(t)) - {c}) for c, t in self.text.items()}
         # a small function that calls no other is copied into every unit that uses it, where cl can
         # inline it; the external definition stays for the rest (addresses, tables)
         leaf = {c for c, t in self.text.items() if len(t) <= SMALL and c.startswith('fn_')}

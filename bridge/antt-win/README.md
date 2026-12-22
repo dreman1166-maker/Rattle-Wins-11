@@ -118,14 +118,15 @@ done
 
 ## Known gaps
 
-* Only the smoke test was run. antt's own test suite was not built or run on Windows (its tests use symlinks, `/proc` and Unix FileExt).
+* It is tested by the smoke test and by the compiler's proving steps (`../../stage2`). antt's own test suite was not built or run on Windows (its tests use symlinks, `/proc` and Unix FileExt).
 * No resource limits on Windows: `getrlimit` says unlimited, so antt's address-space sizing and `ulimit -v` behaviour are not exercised.
 * `madvise` is a no-op, so tables given back are zeroed by hand (slower, and the pages stay committed).
 * Lazy commit: at most 8192 live read-write NORESERVE mappings are watched (beyond that a mapping is committed whole); `munmap` releases a whole mapping only.
   The exception handler is process-wide and sees every access violation first; it commits only inside ranges it reserved.
 * `/proc` metering (memory watchdog, cgroup limits, `statm`) returns "no answer" on Windows, so the watcher thread has nothing to watch.
-* The artifact cache: antt identifies its build by the GNU build id in an ELF note read through `/proc/self/exe`. A Windows exe has none, so
-  antt reports the build as unidentified and never reuses a cache entry (checks still run and succeed, as the smoke test shows).
+* The artifact cache: antt identifies its build by the GNU build id of its ELF file. On Windows it takes the hash that `link /Brepro`
+  writes into the image instead. A program linked without `/Brepro` (the smoke test) has none: antt then reports the build as unidentified
+  and never reuses a cache entry, though checks still run. A step of the compiler that reads another step's parts needs the id.
 * `exit_where_memory_ran_out` hooks SIGABRT through the C runtime; Rust's abort on Windows is a fast-fail, not SIGABRT, so that hook is unlikely to fire.
   `no_huge_pages` and `is_a_background_job` do nothing. `pid_alive` uses `OpenProcess`.
 * No allocator replacement: the Linux image's custom allocator and its x86 `memcpy`/`memset` are not included.

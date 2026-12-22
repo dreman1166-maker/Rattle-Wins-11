@@ -2,7 +2,7 @@
 
 `rattle.exe` and `bootstrap.exe` here are the upstream compiler's own MIR, lowered to C by `tools/cgen.py`
 and compiled with MSVC. They run without WSL. They still write what the Linux compiler writes (Linux is
-their target); turning their output into Windows programs is Stage-2. As in the rest of this repository,
+their target); Stage-2 (`../stage2`) builds them with themselves, and proves and runs programs. As in the rest of this repository,
 nothing here is covered by a proof.
 
 | file | what it does |
@@ -37,6 +37,9 @@ nothing here is covered by a proof.
 `RATTLE_WIN_TRACE=1` makes a panic or fault print its stack as offsets into the image, and names each system
 call that has no Win32 counterpart (`statx`, for which std falls back to `newfstatat`, and `lstat`).
 
+`RATTLE_WIN_ARGS=FILE` gives a program further arguments, one on each line of a UTF-8 file, for command lines longer
+than the 32767 characters that Windows allows.
+
 ## Result (2026-12-22, upstream 3237c149)
 
 | compiler | steps that ran | files identical to Linux |
@@ -46,6 +49,5 @@ call that has no Win32 counterpart (`statx`, for which std falls back to `newfst
 
 ## Limits
 
-* Only the four steps above are compared with Linux. The steps that prove (`theorem`, `verdict` and so on) link
-  against antt but have not been run.
+* Only the four steps above are compared here. `../stage2` compares the others, those that prove among them.
 * `sched_getaffinity` counts the processors of the process's own group, at most 64.

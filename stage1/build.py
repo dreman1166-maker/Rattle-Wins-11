@@ -7,6 +7,7 @@ The number of parallel cl processes follows from the memory that is free when it
 from the core count alone. --no-emit keeps the C already in OUTDIR; --resume also keeps every
 object newer than its source and the headers. A DEP written @ORDER stands for NAME.bodies beside the
 file ORDER for each crate it lists (Bazel labels, dependencies first), but the library's.
+The same C gives the same program, byte for byte (/Brepro: no times in it).
 """
 import sys, os, subprocess, ctypes, time, shutil
 from concurrent.futures import ThreadPoolExecutor
@@ -76,7 +77,7 @@ def main():
     def compile_(s):
         if len(failed) > 5:
             return
-        r = subprocess.run([cl, '/nologo', '/c', opt, '/MT', '/GS-', '/W3', '/bigobj', '/Fo' + obj(s), s],
+        r = subprocess.run([cl, '/nologo', '/c', opt, '/MT', '/Brepro', '/GS-', '/W3', '/bigobj', '/Fo' + obj(s), s],
                            env=env, capture_output=True, text=True, errors='replace')
         done[0] += 1
         if r.returncode:
@@ -96,7 +97,7 @@ def main():
     rsp = os.path.join(out, 'link.rsp')
     with open(rsp, 'w') as f:
         f.write('\n'.join('"%s"' % x for x in [obj(s) for s in srcs] + libs) + '\n' + '\n'.join(SYSTEM_LIBS))
-    r = subprocess.run([link, '/nologo', '/OUT:' + exe, '/MAP:' + exe[:-4] + '.map', '/SUBSYSTEM:CONSOLE', '/STACK:0x10000000',
+    r = subprocess.run([link, '/nologo', '/Brepro', '/OUT:' + exe, '/MAP:' + exe[:-4] + '.map', '/SUBSYSTEM:CONSOLE', '/STACK:0x10000000',
                         '/OPT:REF', '/INCREMENTAL:NO', '/NODEFAULTLIB:oldnames.lib',
                         '/NODEFAULTLIB:msvcrt.lib', '/NODEFAULTLIB:vcruntime.lib', '@' + rsp], env=env, capture_output=True, text=True, errors='replace')
     if r.returncode:

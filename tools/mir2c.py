@@ -241,7 +241,7 @@ class Gen:
                     self.const_into(p, F, env, buf, off + o, relocs)
                 if CL.tag:
                     toff, tsize = CL.tag
-                    buf[off + toff:off + toff + tsize] = var.to_bytes(tsize, 'little')
+                    buf[off + toff:off + toff + tsize] = CL.tags[var].to_bytes(tsize, 'little')
         elif k == 'Repeat':
             CL = self.layout(c[1], env)
             if CL.elem is None or len(c[3]) != 1:
@@ -253,6 +253,11 @@ class Gen:
         else:
             raise Unsupported('static constant %r' % (k,))
 
+
+    def tag_to_variant(self, dst, L, ind):
+        """Local dst holds a tag of layout L: make it the variant's index."""
+        if L.tag and L.tags != list(range(len(L.tags))):
+            self.emit('{ uint64_t tg = rt_get_bits(&l%d); rt_scalar(&l%d, %s); }' % (dst, dst, LAY.variant_of_tag('tg', L)), ind)
 
     def pull_static(self, sid):
         """Find a library static (by its static id) in the .rtb declarations (M2)."""
@@ -1071,6 +1076,8 @@ class Gen:
             else:
                 self.emit(tables + 'rt_construct_at(&l%d, %d, %d, %d, %d, fs, of, sz, "%s", %d); }'
                           % (dst, var, L.size, tagoff, tagsize, clss, n), ind)
+            if L.tag and L.tags[var] != var:   # the runtime wrote the index
+                self.emit('rt_tag_write(rt_val_bytes(&l%d) + %d, %d, %dULL);' % (dst, tagoff, tagsize, L.tags[var]), ind)
         elif k == 'Extract':
             src = self.operand_expr_setup(rv[1], ltypes, gterms, ind, 2)
             L = self.layout(self.local_type(rv[1], ctx), gterms)
@@ -1088,10 +1095,12 @@ class Gen:
             L = self.layout(self.local_type(rv[1], ctx), gterms)
             tagoff, tagsize = L.tag if L.tag else (0, 0)
             self.emit('rt_tag_of(&l%d, %s, %d, %d);' % (dst, src, tagoff, tagsize), ind)
+            self.tag_to_variant(dst, L, ind)
         elif k == 'VariantAt':
             nm, L = self.place(rv[1], ltypes, gterms, ind)
             tagoff, tagsize = L.tag if L.tag else (0, 0)
             self.emit('rt_tag_at(&l%d, &%s, %d, %d);' % (dst, nm, tagoff, tagsize), ind)
+            self.tag_to_variant(dst, L, ind)
         elif k == 'AddressOf':
             nm, L = self.place(rv[1], ltypes, gterms, ind)
             self.emit('rt_addr_of(&l%d, &%s);' % (dst, nm), ind)

@@ -1,0 +1,1 @@
+{"exit":0,"stdout":"2:1:true 3:2:true 4:3:true 5:4:true 10:5:false 11:6:false 12:7:false \n12:7 2:1 10:5 4:3 \n-2:-2:false -1:-1:false 0:0:true 1:1:false \n2:false 1:true 0:false \n-5:false 40:false 1000:true \n9:false 3:true 300:false \n1:false 9223372036854775809:true -9223372036854775808:false 7:true 4\n4 1000 15 \n-1 0 1 1 4 8\n"}

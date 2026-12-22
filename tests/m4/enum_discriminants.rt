@@ -1,0 +1,101 @@
+// Explicit discriminants: memory holds the discriminant (a cast of an enum without fields reads
+// it), and matches, comparisons and statics go by the variant.
+use std::hint::black_box;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Condition { Below = 2, AboveOrEqual = 3, Equal = 4, NotEqual = 5, Parity = 10, NoParity = 11, Less = 12 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Negative { A = -2, B, C, D }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Descending { A = 2, B = 1, C = 0 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spread { Low = -5, Middle = 40, High = 1000 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum Roomy { A = 9, B = 3, C = 300 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+enum Longest { A = 1, B = 0x8000_0000_0000_0001 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+enum SignedLong { A = -0x8000_0000_0000_0000, B = 7 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lone { Four = 4 }
+
+#[derive(Drop)]
+#[repr(u8)]
+enum Coded { Text(String) = 200, Blank = 7, Pair(u32, u8) = 9 }
+
+static TABLE: [Condition; 4] = [Condition::Less, Condition::Below, Condition::Parity, Condition::Equal];
+
+fn name(c: Condition) -> u8 {
+    match c {
+        Condition::Below => 1,
+        Condition::AboveOrEqual => 2,
+        Condition::Equal => 3,
+        Condition::NotEqual => 4,
+        Condition::Parity => 5,
+        Condition::NoParity => 6,
+        Condition::Less => 7,
+    }
+}
+
+fn weigh(c: &Coded) -> u64 {
+    match c {
+        Coded::Text(s) => s.len() as u64,
+        Coded::Blank => 1000,
+        Coded::Pair(a, b) => *a as u64 + *b as u64,
+    }
+}
+
+#[unconfined]
+fn main() {
+    for c in black_box([Condition::Below, Condition::AboveOrEqual, Condition::Equal, Condition::NotEqual,
+        Condition::Parity, Condition::NoParity, Condition::Less])
+    {
+        print!("{}:{}:{} ", c as u16, name(c), c < Condition::Parity);
+    }
+    println!();
+    for c in &TABLE {
+        print!("{}:{} ", *c as u8, name(*c));
+    }
+    println!();
+    for n in black_box([Negative::A, Negative::B, Negative::C, Negative::D]) {
+        print!("{}:{}:{} ", n as i8, n as i64, n == Negative::C);
+    }
+    println!();
+    for d in black_box([Descending::A, Descending::B, Descending::C]) {
+        print!("{}:{} ", d as u8, matches!(d, Descending::B));
+    }
+    println!();
+    for s in black_box([Spread::Low, Spread::Middle, Spread::High]) {
+        print!("{}:{} ", s as i32, matches!(s, Spread::High));
+    }
+    println!();
+    for r in black_box([Roomy::A, Roomy::B, Roomy::C]) {
+        print!("{}:{} ", r as u32, matches!(r, Roomy::B));
+    }
+    println!();
+    for l in black_box([Longest::A, Longest::B]) {
+        print!("{}:{} ", l as u64, matches!(l, Longest::B));
+    }
+    for l in black_box([SignedLong::A, SignedLong::B]) {
+        print!("{}:{} ", l as i64, matches!(l, SignedLong::B));
+    }
+    println!("{}", black_box(Lone::Four) as u8);
+    for c in &black_box([Coded::Text("four".to_string()), Coded::Blank, Coded::Pair(7, 8)]) {
+        print!("{} ", weigh(c));
+    }
+    println!();
+    for (a, b) in black_box([(1u8, 2u8), (2, 2), (3, 2)]) {
+        print!("{} ", a.cmp(&b) as i8);
+    }
+    println!("{} {} {}", size_of::<Condition>(), size_of::<Roomy>(), size_of::<Longest>());
+}

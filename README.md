@@ -5,6 +5,8 @@
 > The **only** thing this repository does is port Rattle from Linux-native to a fully native Windows backend, so it compiles and runs natively for Windows users.
 > Contributors to the Windows-native port: **Claude** and **Grok**.
 
+[![CI](https://github.com/dreman1166-maker/Rattle-Wins-11/actions/workflows/ci.yml/badge.svg)](https://github.com/dreman1166-maker/Rattle-Wins-11/actions/workflows/ci.yml)
+
 # Rattle-Wins-11
 
 A Windows-native edition of [Rattle](https://github.com/anthropics/rattle), the Rust-like language whose contracts and proofs are
@@ -20,9 +22,9 @@ a release of Anthropic's.
 
 ## Install
 
-A release is `rattle-win-x64.zip`, `install.ps1` and `SHA256SUMS.txt`. In PowerShell, with the address where the three are:
+A release is `rattle-win-x64.zip`, `install.ps1` and `SHA256SUMS.txt`, on the [Releases page](https://github.com/dreman1166-maker/Rattle-Wins-11/releases). In PowerShell:
 
-    irm https://WHERE/THE/RELEASE/IS/install.ps1 | iex
+    irm https://github.com/dreman1166-maker/Rattle-Wins-11/releases/download/v0.1.0-win/install.ps1 | iex
 
 Or run `install.ps1` in a folder that has all three. It needs no administrator rights. To compile, the PC needs Windows 10 or 11 for
 x64, CPython 3.9 or later, and MSVC with a Windows SDK (the free Visual Studio Build Tools).

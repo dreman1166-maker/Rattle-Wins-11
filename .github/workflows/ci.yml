@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows-latest
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python sources compile
+        shell: pwsh
+        run: python -m compileall -q tools stage1 stage2 tests bridge
+
+      - name: Release files and attribution are in place
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($n in 'AGENTS.md', 'CLAUDE.md', 'LICENSE', 'NOTICE', 'README.md', 'install.ps1') {
+            if (-not (Test-Path -LiteralPath $n)) { throw "missing $n" }
+          }
+          foreach ($f in 'NOTICE', 'README.md') {
+            $text = Get-Content -LiteralPath $f -Raw
+            foreach ($s in 'Sujay Jayakar', 'Ben Driscoll', 'Rohan Yadav', 'Anthropic PBC', 'https://github.com/anthropics/rattle?tab=Apache-2.0-1-ov-file') {
+              if (-not $text.Contains($s)) { throw "$f is missing: $s" }
+            }
+          }
+
+      - name: .rt, .antt and antt-project.json keep LF line ends
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bad = @()
+          foreach ($f in git ls-files '*.rt' '*.antt' '*antt-project.json') {
+            if ([IO.File]::ReadAllBytes((Join-Path (Get-Location) $f)) -contains 13) { $bad += $f }
+          }
+          if ($bad.Count) { throw ("CRLF in: " + ($bad -join ', ')) }
+          Write-Host 'line ends ok'
+
+      - name: The auto-tuner compiles with MSVC
+        shell: pwsh
+        run: |
+          python -c "import sys, os; sys.path.insert(0, 'tools'); import winenv; tc = winenv.toolchain(); assert tc, winenv.MISSING; winenv.compile_tuner(tc, os.path.abspath('out/ci/rattle_tune.dll'), 'dll'); winenv.compile_tuner(tc, os.path.abspath('out/ci/rattle-tune.exe'), 'exe'); print('tuner ok')"
+          if ($LASTEXITCODE -ne 0) { throw "the tuner does not compile" }
+
+      - name: The published release builds and runs hello.rt and fib.rt
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v0.1.0-win'
+          $dir = Join-Path $env:RUNNER_TEMP 'release'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --dir $dir --pattern rattle-win-x64.zip --pattern SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { throw "cannot download release $tag" }
+          $want = @(Get-Content "$dir/SHA256SUMS.txt" | Where-Object { $_ -match '^[0-9a-f]{64}  rattle-win-x64\.zip$' })
+          if ($want.Count -ne 1) { throw 'SHA256SUMS.txt does not name rattle-win-x64.zip once' }
+          if ((Get-FileHash "$dir/rattle-win-x64.zip" -Algorithm SHA256).Hash.ToLower() -ne $want[0].Substring(0, 64)) { throw 'rattle-win-x64.zip does not match SHA256SUMS.txt' }
+          $x = Join-Path $env:RUNNER_TEMP 'x'
+          Expand-Archive "$dir/rattle-win-x64.zip" -DestinationPath $x
+          $pkg = Join-Path $x 'rattle-win'
+          if (-not (Select-String -LiteralPath "$pkg/NOTICE" -SimpleMatch 'Sujay Jayakar' -Quiet)) { throw 'the packaged NOTICE lacks the attribution' }
+          & "$pkg/bin/rattle.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "rattle.exe --help failed: $LASTEXITCODE" }
+          $cases = @(
+            @{ src = 'examples/hello.rt'; args = @('--portable'); out = "hello`n"; exit = 0 },
+            @{ src = 'examples/fib.rt'; args = @(); out = ''; exit = 55 }
+          )
+          foreach ($c in $cases) {
+            $built = & "$pkg/bin/rattle-run.cmd" @($c.args) --build-only (Join-Path $pkg $c.src) 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "$($c.src) does not build: $built" }
+            $exe = ($built | Select-Object -Last 1).ToString().Trim()
+            $got = (& $exe | Out-String) -replace "`r`n", "`n"
+            $code = $LASTEXITCODE
+            if ($code -ne $c.exit -or $got -ne $c.out) { throw "$($c.src): exit $code, stdout '$got'" }
+            Write-Host "$($c.src): exit $code, ok"
+          }

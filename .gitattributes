@@ -5,3 +5,6 @@ antt-project.json   text eol=lf
 
 # Other projects' licenses, as those have them.
 notices/**          -text
+
+# Exclude third-party legal HTML notices from GitHub Linguist language stats
+notices/** linguist-documentation

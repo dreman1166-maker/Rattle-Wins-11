@@ -1,0 +1,7 @@
+# These are hashed, and compared byte for byte with what Linux makes of them: LF on every PC, whatever core.autocrlf says.
+*.antt              text eol=lf
+antt-project.json   text eol=lf
+*.rt                text eol=lf
+
+# Other projects' licenses, as those have them.
+notices/**          -text

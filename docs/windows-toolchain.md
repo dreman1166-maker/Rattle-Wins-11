@@ -62,7 +62,18 @@ and writes nothing.
     python tools/package.py OUTDIR                       add --proofs for `rattle-run --proved` (3 GB more)
 
 The folder can be moved and renamed. `package.py` looks into every file for the names of the PC, the user and their folders, and
-fails if it finds one. It writes `SHA256SUMS`.
+fails if it finds one. It writes `SHA256SUMS`, and puts `LICENSE`, `NOTICE` and `notices/` (the licenses of all that is linked) beside it.
+
+### A release
+
+    python tools/package.py --release RELEASE_DIR --url https://WHERE/IT/WILL/BE OUTDIR
+
+`RELEASE_DIR` gets `rattle-win-x64.zip`, `install.ps1` and `SHA256SUMS.txt`, all three to be put at that address. Then this installs it, in
+PowerShell and without administrator rights, into `%LOCALAPPDATA%\Programs\rattle-win`, and adds its `bin` to the user's `PATH`:
+
+    irm https://WHERE/IT/WILL/BE/install.ps1 | iex
+
+`install.ps1` checks the `.zip` against `SHA256SUMS.txt`. Without `--url` it installs from its own folder. Its first lines say what can be set.
 
 ## Tests
 
@@ -72,4 +83,5 @@ fails if it finds one. It writes `SHA256SUMS`.
     python tests/test_security.py COMPILER HOME          every finding of m5-audit.md
     python tests/run_native.py COMPILER LIB              m1 to m4 and multicrate
     python tests/run_fast.py [--portable]                the same through cgen.py, after run_native.py
+    python tests/test_release.py COMPILER HOME           the .zip, its licenses and checksums, and install.ps1
     python tests/test_wrong_proof.py COMPILER HOME       wrong proofs are refused

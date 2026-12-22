@@ -1,0 +1,19 @@
+Rattle-Wins-11
+A Windows-native edition of Rattle.
+
+The full source of Rattle came from https://github.com/anthropics/rattle, which is under the Apache License 2.0;
+commit 3237c1496bb7566637d2bacf51c67d8c984d4e56. Its own notice says:
+
+    Rattle
+    Copyright 2026 Anthropic PBC
+    This product includes software developed at Anthropic PBC.
+
+Rattle-Wins-11 is not a release of Anthropic's.
+
+What was changed: rattle.exe is Rattle's compiler, translated to C by this edition's tools and compiled with MSVC,
+with this edition's Windows runtime, and with a build of AnTT that has changes for Windows
+(bridge/antt-win/windows.patch in this edition's repository). The other programs and scripts, in bin, runtime, stage1,
+stage2 and tools, are this edition's own.
+
+All of it is under the Apache License 2.0, in LICENSE. The work of others that it holds is listed in notices/README.md,
+with each project's license and notices beside it.

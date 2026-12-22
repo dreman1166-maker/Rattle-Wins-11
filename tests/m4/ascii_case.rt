@@ -1,0 +1,26 @@
+// Stage-1 regression: core's vector change of ASCII case, whose lane arithmetic is a saturating Sub,
+// over every byte value at lengths below, at and above its 8- and 16-byte blocks.
+#![dialect(Rust)]
+
+fn main() {
+    let mut wrong = 0;
+    let mut sum: u32 = 0;
+    for len in [1usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 100, 256] {
+        for start in 0..256usize {
+            let bytes: Vec<u8> = (0..len).map(|i| ((start + i) % 256) as u8).collect();
+            let (mut low, mut up) = (bytes.clone(), bytes.clone());
+            low.make_ascii_lowercase();
+            up.make_ascii_uppercase();
+            for i in 0..len {
+                let b = bytes[i];
+                let l = if b >= 65 && b <= 90 { b + 32 } else { b };
+                let u = if b >= 97 && b <= 122 { b - 32 } else { b };
+                if low[i] != l || up[i] != u { wrong += 1; }
+                sum = sum.wrapping_mul(31).wrapping_add(low[i] as u32).wrapping_add((up[i] as u32) << 8);
+            }
+        }
+    }
+    println!("wrong {}", wrong);
+    println!("sum {}", sum);
+    println!("{}", "Hello, WORLD [@`{] The Quick Brown FOX".to_ascii_lowercase());
+}

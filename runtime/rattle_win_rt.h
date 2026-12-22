@@ -52,6 +52,9 @@ __declspec(dllimport) uint16_t* __stdcall GetCommandLineW(void);
 __declspec(dllimport) uint16_t* __stdcall GetEnvironmentStringsW(void);
 __declspec(dllimport) BOOL __stdcall FreeEnvironmentStringsW(uint16_t* block);
 
+/* RATTLE_WIN_CRT (Stage-1, runtime/rattle_fast_rt.c): the program links the static C runtime, which
+   brings its own TLS directory, memcpy, memset, _fltused and entry point. */
+#ifndef RATTLE_WIN_CRT
 /* Implicit thread-local storage without the CRT: the loader's TLS directory, as the CRT's
    tlssup.obj defines it. With it, every __declspec(thread) variable (the runtime's per-thread
    state below and each Rattle thread local, see mir2c's ThreadLocalPointer) gets a zero-filled
@@ -70,6 +73,7 @@ __declspec(allocate(".CRT$XLZ")) void* __xl_z = 0;
 typedef struct { uint64_t start, end, index, callbacks; DWORD zero_fill, characteristics; } rt_tls_directory;
 __declspec(allocate(".rdata$T")) const rt_tls_directory _tls_used = {
     (uint64_t)&_tls_start, (uint64_t)&_tls_end, (uint64_t)&_tls_index, (uint64_t)(&__xl_a + 1), 0, 0 };
+#endif
 
 #define RT_STD_OUTPUT ((DWORD)-11)
 #define RT_STD_ERROR  ((DWORD)-12)
@@ -88,10 +92,12 @@ typedef struct {
 
 void* memcpy(void* d, const void* s, uint64_t n);
 void* memset(void* d, int c, uint64_t n);
+#ifndef RATTLE_WIN_CRT
 /* no-CRT implementations (also used when the compiler does not inline the intrinsic) */
 #pragma function(memcpy, memset)
 void* memcpy(void* d, const void* s, uint64_t n) { volatile uint8_t* dd = (volatile uint8_t*)d; const volatile uint8_t* ss = (const volatile uint8_t*)s; for (uint64_t i = 0; i < n; i++) dd[i] = ss[i]; return d; }
 void* memset(void* d, int c, uint64_t n) { volatile uint8_t* dd = (volatile uint8_t*)d; for (uint64_t i = 0; i < n; i++) dd[i] = (uint8_t)c; return d; }
+#endif
 
 static void rt_write(DWORD which, const void* buf, uint64_t n) {
     HANDLE h = GetStdHandle(which);
@@ -800,7 +806,9 @@ static int rt_is128(const rv_t* v, uint64_t lo, uint64_t hi) { rt_w128 x = rt_ge
 #include <immintrin.h>   /* SSE2 sqrt and conversions, FMA3; intrinsics only, nothing is linked */
 void __cpuid(int info[4], int leaf);
 #pragma intrinsic(__cpuid)
+#ifndef RATTLE_WIN_CRT
 int _fltused = 0;        /* MSVC references it from any code that uses floating point; the CRT has no part here */
+#endif
 #define RT_FSIGN(w)  ((w) ? 0x8000000000000000ULL : 0x80000000ULL)
 #define RT_FINF(w)   ((w) ? 0x7FF0000000000000ULL : 0x7F800000ULL)
 #define RT_FQUIET(w) ((w) ? 0x0008000000000000ULL : 0x00400000ULL)
@@ -1933,6 +1941,116 @@ static void rt_sys_getcwd(rv_t* d, const rv_t* buf, const rv_t* size) {
     out[bytes] = 0;
     rt_scalar(d, (uint64_t)bytes + 1);
 }
+/* pread64(fd, buffer, size, offset) and pwrite64(fd, bytes, size, offset) -> bytes moved, at an
+   offset of their own and without moving the descriptor's: a synchronous Win32 handle takes the
+   offset from an OVERLAPPED but then moves its file pointer, so that is put back, under a lock per
+   descriptor (a plain read, write or lseek of the same descriptor on another thread at that moment
+   could still see it moved). A negative offset is EINVAL and a pipe or console ESPIPE. */
+__declspec(dllimport) BOOL __stdcall MoveFileExW(const uint16_t* from, const uint16_t* to, DWORD flags);
+__declspec(dllimport) BOOL __stdcall QueryPerformanceCounter(int64_t* t);
+__declspec(dllimport) BOOL __stdcall QueryPerformanceFrequency(int64_t* f);
+__declspec(dllimport) void __stdcall GetSystemTimePreciseAsFileTime(uint64_t* t);
+__declspec(dllimport) void __stdcall Sleep(DWORD ms);
+__declspec(dllimport) HANDLE __stdcall GetCurrentProcess(void);
+__declspec(dllimport) BOOL __stdcall GetProcessAffinityMask(HANDLE p, uint64_t* own, uint64_t* all);
+static void* rt_fd_pos_lock[RT_MAX_FDS];
+static void rt_at_offset(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* size, const rv_t* off, int writing) {
+    uint64_t f = rt_get_bits(fd) & 0xffffffffULL, n = rt_get_bits(size), o = rt_get_bits(off);
+    HANDLE h = rt_fd_handle(f);
+    struct { uint64_t internal, high, offset; HANDLE event; } at;
+    void* p = (void*)(uintptr_t)rt_ptr(buf);
+    int64_t pos = 0;
+    DWORD done = 0, e = 0;
+    if (!h) { rt_fail(d, 9); return; }
+    if ((int64_t)o < 0) { rt_fail(d, 22); return; }
+    if (GetFileType(h) != 1 /* FILE_TYPE_DISK */) { rt_fail(d, 29); return; }
+    if (n > 0x7fffffffULL) n = 0x7fffffffULL;
+    if (!n) { rt_scalar(d, 0); return; }
+    memset(&at, 0, sizeof at);
+    at.offset = o;
+    AcquireSRWLockExclusive(&rt_fd_pos_lock[f]);
+    SetFilePointerEx(h, 0, &pos, 1 /* FILE_CURRENT */);
+    if (!(writing ? WriteFile(h, p, (DWORD)n, &done, &at) : ReadFile(h, p, (DWORD)n, &done, &at))) e = GetLastError();
+    SetFilePointerEx(h, pos, 0, 0 /* FILE_BEGIN */);
+    ReleaseSRWLockExclusive(&rt_fd_pos_lock[f]);
+    if (e && !(e == 38 /* HANDLE_EOF */ && !writing)) { rt_fail(d, e == 5 ? 9 : rt_errno_of(e)); return; }
+    rt_scalar(d, done);
+}
+static void rt_sys_pread64(rv_t* d, const rv_t* fd, const rv_t* buf, const rv_t* size, const rv_t* off) { rt_at_offset(d, fd, buf, size, off, 0); }
+static void rt_sys_pwrite64(rv_t* d, const rv_t* fd, const rv_t* bytes, const rv_t* size, const rv_t* off) { rt_at_offset(d, fd, bytes, size, off, 1); }
+/* renameat2(olddirfd, old, newdirfd, new, flags, old_size, new_size) -> 0. An existing file is
+   replaced (MoveFileExW), as is an empty directory by a directory; a file onto a directory is
+   EISDIR, a directory onto a file ENOTDIR. RENAME_NOREPLACE 1 is EEXIST for an existing name;
+   the other flags have no Win32 counterpart and are EINVAL. */
+static void rt_sys_renameat2(rv_t* d, const rv_t* olddir, const rv_t* old, const rv_t* newdir, const rv_t* to, const rv_t* flags,
+                             const rv_t* old_size, const rv_t* new_size) {
+    uint64_t err = 0, n = 0;
+    uint32_t f = (uint32_t)rt_get_bits(flags);
+    const uint16_t* w;
+    uint16_t* from;
+    DWORD a, b;
+    if (f > 1) { rt_fail(d, 22); return; }
+    w = rt_path(old, old_size, &err);
+    if (w) w = rt_at_path(olddir, w, &err);
+    if (!w) { rt_fail(d, err); return; }
+    while (w[n]) n++;
+    from = (uint16_t*)HeapAlloc(GetProcessHeap(), 0, 2 * (n + 1));   /* the path buffers are used again */
+    if (!from) { rt_fail(d, 12); return; }
+    memcpy(from, w, 2 * (n + 1));
+    w = rt_path(to, new_size, &err);
+    if (w) w = rt_at_path(newdir, w, &err);
+    if (w) {
+        a = GetFileAttributesW(from);
+        if (a == 0xFFFFFFFFUL) err = rt_errno_of(GetLastError());
+        else {
+            b = GetFileAttributesW(w);
+            if (b != 0xFFFFFFFFUL && !f && ((a ^ b) & 0x10)) err = (b & 0x10) ? 21 : 20;
+            else if (b != 0xFFFFFFFFUL && !f && (b & 0x10) && !RemoveDirectoryW(w)) err = rt_errno_of(GetLastError());
+            else if (!MoveFileExW(from, w, f ? 0 : 1 /* REPLACE_EXISTING */)) err = rt_errno_of(GetLastError());
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, from);
+    if (err) { rt_fail(d, err); return; }
+    rt_scalar(d, 0);
+}
+/* clock_gettime(clock, time) -> 0: (seconds, nanoseconds), CLOCK_REALTIME 0 or CLOCK_MONOTONIC 1 */
+static void rt_sys_clock_gettime(rv_t* d, const rv_t* clock, const rv_t* time) {
+    uint8_t* p = (uint8_t*)(uintptr_t)rt_ptr(time);
+    uint32_t c = (uint32_t)rt_get_bits(clock);
+    if (c == 0) {
+        uint64_t t;
+        GetSystemTimePreciseAsFileTime(&t);
+        t -= 116444736000000000ULL;
+        rt_put64(p, t / 10000000ULL); rt_put64(p + 8, t % 10000000ULL * 100);
+    } else if (c == 1) {
+        int64_t t, f;
+        QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f);
+        rt_put64(p, (uint64_t)(t / f)); rt_put64(p + 8, (uint64_t)(t % f) * 1000000000ULL / (uint64_t)f);
+    } else { rt_fail(d, 22); return; }
+    rt_scalar(d, 0);
+}
+/* nanosleep(asked, left) -> 0: whole milliseconds, rounded up; nothing interrupts it */
+static void rt_sys_nanosleep(rv_t* d, const rv_t* asked, const rv_t* left) {
+    const uint8_t* p = (const uint8_t*)(uintptr_t)rt_ptr(asked);
+    uint64_t s, n, ms;
+    (void)left;
+    if (!p) { rt_fail(d, 14); return; }
+    memcpy(&s, p, 8); memcpy(&n, p + 8, 8);
+    if ((int64_t)s < 0 || n >= 1000000000ULL) { rt_fail(d, 22); return; }
+    for (; s > 1000000; s -= 1000000) Sleep(1000000000);
+    ms = s * 1000 + (n + 999999) / 1000000;
+    Sleep((DWORD)ms);
+    rt_scalar(d, 0);
+}
+/* sched_getaffinity(0, size, mask) -> the bytes written: the processors of this process's group */
+static void rt_sys_sched_getaffinity(rv_t* d, const rv_t* pid, const rv_t* size, const rv_t* mask) {
+    uint64_t own = 0, all = 0;
+    if ((uint32_t)rt_get_bits(pid) != 0) { rt_fail(d, 3); return; }
+    if ((uint32_t)rt_get_bits(size) < 8) { rt_fail(d, 22); return; }
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &own, &all) || !own) { rt_fail(d, 38); return; }
+    rt_put64((uint8_t*)(uintptr_t)rt_ptr(mask), own);
+    rt_scalar(d, 8);
+}
 /* exit_group(status: u8) */
 static void rt_sys_exit_group(rv_t* d, const rv_t* status) {
     (void)d;
@@ -2073,10 +2191,12 @@ static void rt_build_inputs(void) {
 }
 
 void rattle_user_main(void);
+#ifndef RATTLE_WIN_CRT
 void rattle_start(void) {
     rt_thread_init();
     rt_build_inputs();
     rattle_user_main();
     ExitProcess((unsigned int)rt_main_result);
 }
+#endif
 #endif

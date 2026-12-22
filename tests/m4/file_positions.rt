@@ -1,0 +1,49 @@
+// Stage-1 regression: pread64, pwrite64, renameat2, clock_gettime, nanosleep and sched_getaffinity
+// through std. Files are made in the working directory with create_new, so nothing that exists is
+// touched, and are removed at the end. Expected output: the Linux reference (tests/linux_ref.py).
+#![dialect(Rust)]
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant, SystemTime};
+
+const A: &str = "rattle_stage1_positions_a.tmp";
+const B: &str = "rattle_stage1_positions_b.tmp";
+
+fn make(path: &str, bytes: &[u8]) -> File {
+    let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(path).unwrap();
+    file.write_all(bytes).unwrap();
+    file
+}
+
+fn main() {
+    let mut a = make(A, b"0123456789");
+    a.seek(SeekFrom::Start(3)).unwrap();
+    let mut four = [0u8; 4];
+    a.read_exact_at(&mut four, 5).unwrap();
+    println!("read at 5: {}", four == *b"5678");
+    println!("position kept: {}", a.stream_position().unwrap());
+    a.write_all_at(b"XY", 8).unwrap();
+    println!("position kept: {}", a.stream_position().unwrap());
+    a.write_all_at(b"Z", 12).unwrap();
+    let mut rest = Vec::new();
+    a.read_to_end(&mut rest).unwrap();
+    println!("rest: {:?}", rest);
+    println!("past the end: {}", a.read_exact_at(&mut four, 11).is_err());
+    println!("at the end: {}", a.read_at(&mut four, 13).unwrap());
+    drop(a);
+
+    drop(make(B, b"old"));
+    fs::rename(A, B).unwrap();
+    println!("replaced: {} {}", fs::metadata(A).is_err(), fs::metadata(B).unwrap().len());
+    println!("missing: {:?}", fs::rename(A, B).map_err(|e| e.kind()));
+    fs::remove_file(B).unwrap();
+
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_millis(30));
+    let slept = start.elapsed();
+    println!("slept: {}", slept >= Duration::from_millis(29) && slept < Duration::from_secs(20));
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    println!("after 2026: {}", since > 1_767_225_600 && since < 4_000_000_000);
+    println!("processors: {}", std::thread::available_parallelism().unwrap().get() >= 1);
+}

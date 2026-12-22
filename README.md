@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **Attribution, please read first.** I, Dre (dreman1166-maker), did **not** write the Rattle language or any of the upstream Rattle source code.
+> Rattle was created at **Anthropic PBC** by **Sujay Jayakar** (@antsujay), **Ben Driscoll** ([benjamindriscoll.com](https://benjamindriscoll.com)) and **Rohan Yadav** ([rohany.github.io](https://rohany.github.io)).
+> The full source of Rattle came directly from <https://github.com/anthropics/rattle?tab=Apache-2.0-1-ov-file>, under the Apache License 2.0. Upstream's LICENSE and NOTICE are kept intact.
+> The **only** thing this repository does is port Rattle from Linux-native to a fully native Windows backend, so it compiles and runs natively for Windows users.
+> Contributors to the Windows-native port: **Claude** and **Grok**.
+
 # Rattle-Wins-11
 
 A Windows-native edition of [Rattle](https://github.com/anthropics/rattle), the Rust-like language whose contracts and proofs are
